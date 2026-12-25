@@ -28,6 +28,8 @@ const NUMBER_ROLES: [&str; 5] = ["slider", "spin button", "progress bar", "level
 /// How long an app may take to answer one call, and all calls for one tree.
 const CALL_TIMEOUT: Duration = Duration::from_secs(1);
 const TREE_TIMEOUT: Duration = Duration::from_secs(8);
+/// Most arrow key presses to set a number.
+const MAX_KEY_PRESSES: f64 = 500.0;
 const SET_NUMBER_TIMEOUT: Duration = Duration::from_millis(500);
 /// Time for an app to move its content after the scroll bar moved.
 const SCROLL_DELAY: Duration = Duration::from_millis(60);
@@ -399,8 +401,14 @@ impl Accessibility {
     }
 
     /// Changes the number of a slider or similar widget. Returns the new number, which
-    /// can differ if the widget has fixed steps.
-    pub fn set_widget_number(&self, widget: &Widget, value: f64) -> Result<f64> {
+    /// can differ if the widget has fixed steps. Uses `press_key` with the arrow keys if
+    /// the app ignores the request, as Chromium 102 does in Qt.
+    pub fn set_widget_number(
+        &self,
+        widget: &Widget,
+        value: f64,
+        press_key: impl Fn(&str) -> Result<()>,
+    ) -> Result<f64> {
         let old = widget.number.context("this widget has no number that can be set")?;
         ensure!(
             (old.min..=old.max).contains(&value),
@@ -409,13 +417,48 @@ impl Accessibility {
             old.max
         );
         self.set_number(&widget.object, value).context("the app does not allow this")?;
+        let object = &widget.object;
+        if value == old.current {
+            return Ok(value);
+        }
+        if let Some(new) = self.wait_for_number(object, |new| new != old.current)? {
+            return Ok(new);
+        }
+
+        const IGNORED: &str = "the widget did not take the value";
+        let is_focused = self.call::<bool, _>(object, COMPONENT, "GrabFocus", &());
+        ensure!(is_focused.unwrap_or(false), IGNORED);
+        let key = if value > old.current { "Right" } else { "Left" };
+        press_key(key)?;
+        // The first press shows the size of a step.
+        let first = self.wait_for_number(object, |new| new != old.current)?.context(IGNORED)?;
+        let step = first - old.current;
+        let presses = ((value - first) / step).round().max(0.0);
+        ensure!(
+            step.signum() == (value - old.current).signum() && presses <= MAX_KEY_PRESSES,
+            "the widget ignores the value, and the arrow keys change it to {first}"
+        );
+        for _ in 0..presses as u32 {
+            press_key(key)?;
+        }
+        let is_near = |new: f64| (new - value).abs() <= step.abs() * 0.51;
+        match self.wait_for_number(object, is_near)? {
+            Some(new) => Ok(new),
+            None => bail!("the value is now {}", self.number(object)?.current),
+        }
+    }
+
+    /// Returns the number of a widget once it passes the test, or `None` if it does not.
+    fn wait_for_number(&self, object: &Object, test: impl Fn(f64) -> bool) -> Result<Option<f64>> {
         let deadline = Instant::now() + SET_NUMBER_TIMEOUT;
         loop {
-            let new = self.number(&widget.object)?.current;
-            if new != old.current || new == value {
-                return Ok(new);
+            let new = self.number(object)?.current;
+            if test(new) {
+                return Ok(Some(new));
             }
-            ensure!(Instant::now() < deadline, "the widget did not take the value");
+            if Instant::now() >= deadline {
+                return Ok(None);
+            }
             thread::sleep(Duration::from_millis(20));
         }
     }

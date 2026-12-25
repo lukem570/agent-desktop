@@ -128,8 +128,12 @@ impl Desktop {
         query: &Query,
         value: f64,
     ) -> anyhow::Result<String> {
-        let (accessibility, _, widget) = self.find_widget(id, query)?;
-        let new = accessibility.set_widget_number(&widget, value)?;
+        let (accessibility, window, widget) = self.find_widget(id, query)?;
+        let press_key = |key: &str| {
+            self.compositor.focus_window(window.id)?;
+            self.compositor.press_key(key)
+        };
+        let new = accessibility.set_widget_number(&widget, value, press_key)?;
         Ok(format!("{} {:?} now has the value {new}", widget.role, widget.name))
     }
 
