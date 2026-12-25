@@ -1,0 +1,146 @@
+# agent-desktop progress
+
+Author: Luke
+Date: 2026-12-24
+
+## Definitions
+
+| Term | Definition |
+|---|---|
+| AccessKit | A Rust library that sends the widget tree of a custom-drawn app to AT-SPI. |
+| AT-SPI | Assistive Technology Service Provider Interface. The Linux D-Bus interface that describes an app's widgets. |
+| Custom-drawn app | An app that draws its whole window as one image, without toolkit widgets. Examples: games, canvas apps and some egui apps. |
+| dconf | The database in which GNOME stores settings. |
+| OCR | Optical character recognition. It finds text in an image. |
+| Portal | A D-Bus service that shows dialogs, such as a file chooser, for an app. |
+| XWayland | An X server that shows X11 apps on a Wayland compositor. |
+
+## Abstract
+
+These sections list the work on agent-desktop. A checked box marks finished work.
+
+| Item | Description |
+|---|---|
+| Basic compositor | Shows, captures and controls app windows. |
+| Isolation | Separates apps from the user's session and files. |
+| Accessibility | Finds and operates widgets by role and name. |
+| Custom-drawn apps | Finds text and controls in the screen image when an app has no widget tree. |
+| Waiting | Replaces repeated screenshots with calls that wait for a condition. |
+| Later | Lists work that has no planned order. |
+
+## Basic compositor
+
+- [x] Headless screen drawn on the CPU
+- [x] Windows, menus, subsurfaces, maximize and fullscreen
+- [x] Keyboard, pointer buttons, wheel and drag
+- [x] Clipboard between apps on the virtual screen
+- [x] Screenshots as PNG
+- [x] MCP server that starts apps and reads their output
+- [x] Agent skill
+- [x] Tests with a real Wayland client
+
+Checked by hand with a GTK 4 app and KWrite (Qt 6). Firefox and VS Code (Electron) start and take input. Tauri and SDL apps are not checked.
+
+## Isolation
+
+- [x] Private D-Bus session for each server, without `dbus-run-session`
+- [x] Private `XDG_RUNTIME_DIR`
+- [x] Option for temporary config, data, state and cache directories (`--temp-settings`)
+- [x] Copy of the theme settings in the temporary config directory
+- [x] No access to the user's sound and notifications
+- [x] Optional `bwrap` sandbox for files and network (`--sandbox`)
+- [x] Test that a single-instance app opens on the virtual screen while another copy runs
+
+Not done:
+
+- [ ] Copy theme settings that GNOME stores in dconf
+- [ ] Portals for sandboxed apps
+- [ ] Delete directories left by a server that was killed
+
+## Accessibility
+
+- [x] AT-SPI registry on the private D-Bus session
+- [x] AT-SPI for sandboxed apps
+- [x] Accessibility support in GTK, Qt, Firefox and Chromium apps
+- [x] Tool that returns the widget tree with role, name, state and position (`list_widgets`)
+- [x] Widget positions as screen positions, including widgets in open menus
+- [x] Tool that clicks a widget by role and name (`click_widget`)
+- [x] Tool that sets the text of a widget (`set_widget_text`)
+- [x] Error for apps without a widget tree, with the names of the tools for custom-drawn apps
+
+Checked by hand with KWrite, Firefox and VS Code. The tests use a GTK 4 app.
+
+Not done:
+
+- [ ] Scroll a widget into view before clicking it
+- [ ] Read and set sliders and other widgets with a number
+- [ ] Automatic tests with Qt and Chromium apps
+
+## Custom-drawn apps
+
+These tools use the screen image, so they do not need AT-SPI.
+
+- [x] Detection of apps with no widget tree, or a tree with only a window frame
+- [x] Comparison of OCR engines on small and light-on-dark text
+- [x] Tool that returns the text on the screen with positions (`read_text`)
+- [x] Tool that clicks text, with an error if the text occurs more than once (`click_text`)
+- [x] Detection of icons and boxes by their edges
+- [x] Numbered marks on each widget, text, box and icon (`mark_screen`)
+- [x] Tool that clicks a mark by its number (`click_mark`)
+- [x] Tool that finds a given image, such as an icon file, on the screen (`find_image`)
+- [x] Screenshots of one window or region, with an option to enlarge them
+- [x] OCR text and AT-SPI widgets in the same format, with the source of each item
+- [x] Widgets of apps that use AccessKit
+- [x] Instructions in the skill for adding AccessKit to an app
+- [x] Tests with an app that draws its own text and buttons into one buffer
+
+Checked by hand with an egui app, KWrite and VS Code.
+
+OCR comparison on 24 generated images with text of 10 to 16 pixels:
+
+| Engine | Phrases without an error |
+|---|---|
+| Tesseract, image not prepared | 62% |
+| `ocrs`, best size | 74% |
+| Tesseract, two prepared images | 93% |
+
+Not done:
+
+- [ ] Correct letters that OCR confuses, such as `x` and `X`, or `0` and `8`
+- [ ] Find images that have a different size on the screen
+- [ ] Automatic test with an AccessKit app
+
+## Waiting
+
+- [x] `wait_for_window`, with a title or app id and a timeout
+- [x] `wait_for_idle`, which returns when the screen stops changing
+- [x] `wait_for_exit`, which returns the exit status of an app
+- [x] `wait_for_widget`
+- [x] `wait_for_text`
+- [x] Early return with the app output if the app exits during a wait
+- [x] Option of input tools that waits and returns a screenshot (`screenshot`)
+
+Checked by hand with KWrite and VS Code. The tests use a GTK 4 app that opens late.
+
+Not done:
+
+- [ ] Wait until a window, widget or text disappears
+- [ ] Wait until a widget is enabled
+- [ ] Ignore block cursors, such as those in terminals, in `wait_for_idle`
+
+## Later
+
+- [ ] A B testing to reduce cost and token usage
+- [ ] Evaluating agent performance on a suite of test applications
+- [ ] Cursor in screenshots
+- [ ] Image comparison between two screenshots
+- [ ] Characters outside the US keyboard layout
+- [ ] Moving windows, by tool and by title bar drag
+- [ ] Held keys and key repeat
+- [ ] Touch input
+- [ ] Output scale and screen resize while running
+- [ ] GPU buffers (`linux-dmabuf`) for OpenGL and Vulkan apps
+- [ ] XWayland for X11 apps
+- [ ] Portals for file dialogs
+- [ ] Several virtual screens in one server
+- [ ] Video recording

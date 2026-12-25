@@ -1,0 +1,24 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y at-spi2-core bubblewrap dbus fonts-dejavu-core fuse3 gir1.2-gtk-4.0 libpixman-1-dev libxkbcommon-dev python3-cairo python3-gi python3-gi-cairo tesseract-ocr xkb-data
+      # Lets bwrap create user namespaces.
+      - run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - run: rustup toolchain install stable --profile minimal --component clippy,rustfmt && rustup default stable
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: |
+          export XDG_RUNTIME_DIR="$(mktemp -d)"
+          PATH="/usr/bin:$PATH" cargo test --workspace --locked
