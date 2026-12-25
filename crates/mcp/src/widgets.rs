@@ -31,6 +31,8 @@ const TREE_TIMEOUT: Duration = Duration::from_secs(8);
 /// Most arrow key presses to set a number.
 const MAX_KEY_PRESSES: f64 = 500.0;
 const SET_NUMBER_TIMEOUT: Duration = Duration::from_millis(500);
+/// How long an app gets to react to a key, also on a busy computer.
+const KEY_TIMEOUT: Duration = Duration::from_secs(2);
 /// Time for an app to move its content after the scroll bar moved.
 const SCROLL_DELAY: Duration = Duration::from_millis(60);
 const MAX_SCROLL_STEPS: u32 = 10;
@@ -421,17 +423,27 @@ impl Accessibility {
         if value == old.current {
             return Ok(value);
         }
-        if let Some(new) = self.wait_for_number(object, |new| new != old.current)? {
+        if let Some(new) =
+            self.wait_for_number(object, SET_NUMBER_TIMEOUT, |new| new != old.current)?
+        {
             return Ok(new);
         }
 
         const IGNORED: &str = "the widget did not take the value";
-        let is_focused = self.call::<bool, _>(object, COMPONENT, "GrabFocus", &());
-        ensure!(is_focused.unwrap_or(false), IGNORED);
         let key = if value > old.current { "Right" } else { "Left" };
-        press_key(key)?;
-        // The first press shows the size of a step.
-        let first = self.wait_for_number(object, |new| new != old.current)?.context(IGNORED)?;
+        // The first press shows the size of a step. An app that is still busy with the
+        // focus can miss it, so try twice.
+        let mut first = None;
+        for _ in 0..2 {
+            let is_focused = self.call::<bool, _>(object, COMPONENT, "GrabFocus", &());
+            ensure!(is_focused.unwrap_or(false), IGNORED);
+            press_key(key)?;
+            first = self.wait_for_number(object, KEY_TIMEOUT, |new| new != old.current)?;
+            if first.is_some() {
+                break;
+            }
+        }
+        let first = first.context(IGNORED)?;
         let step = first - old.current;
         let presses = ((value - first) / step).round().max(0.0);
         ensure!(
@@ -442,15 +454,20 @@ impl Accessibility {
             press_key(key)?;
         }
         let is_near = |new: f64| (new - value).abs() <= step.abs() * 0.51;
-        match self.wait_for_number(object, is_near)? {
+        match self.wait_for_number(object, KEY_TIMEOUT, is_near)? {
             Some(new) => Ok(new),
             None => bail!("the value is now {}", self.number(object)?.current),
         }
     }
 
     /// Returns the number of a widget once it passes the test, or `None` if it does not.
-    fn wait_for_number(&self, object: &Object, test: impl Fn(f64) -> bool) -> Result<Option<f64>> {
-        let deadline = Instant::now() + SET_NUMBER_TIMEOUT;
+    fn wait_for_number(
+        &self,
+        object: &Object,
+        timeout: Duration,
+        test: impl Fn(f64) -> bool,
+    ) -> Result<Option<f64>> {
+        let deadline = Instant::now() + timeout;
         loop {
             let new = self.number(object)?.current;
             if test(new) {
