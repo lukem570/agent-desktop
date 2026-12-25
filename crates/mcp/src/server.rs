@@ -929,12 +929,17 @@ impl Server {
 #[tool_handler]
 impl ServerHandler for Server {
     fn get_info(&self) -> ServerConfig {
+        let desktop = self.desktop();
+        let mut instructions = format!("{INSTRUCTIONS} {}", desktop.session.describe());
+        if desktop.compositor.uses_gpu() {
+            instructions.push_str(" Apps can draw on the GPU.");
+        }
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new(
                 env!("CARGO_PKG_NAME"),
                 env!("CARGO_PKG_VERSION"),
             ))
-            .with_instructions(format!("{INSTRUCTIONS} {}", self.desktop().session.describe()))
+            .with_instructions(instructions)
     }
 }
 
@@ -965,12 +970,17 @@ mod tests {
     }
 
     fn launch(app: &str, options: Options, env: &[(&str, &str)]) -> (Desktop, u32) {
+        launch_with(Config { x11: true, ..Default::default() }, app, options, env)
+    }
+
+    fn launch_with(
+        config: Config,
+        app: &str,
+        options: Options,
+        env: &[(&str, &str)],
+    ) -> (Desktop, u32) {
         let mut session = Session::create(options).unwrap();
-        let compositor = Compositor::start_at(
-            Config { x11: true, ..Default::default() },
-            &session.wayland_socket(),
-        )
-        .unwrap();
+        let compositor = Compositor::start_at(config, &session.wayland_socket()).unwrap();
         session.start_bus(compositor.x11_display()).unwrap();
         let mut desktop = Desktop {
             apps: Apps::default(),
@@ -1065,6 +1075,36 @@ mod tests {
         let (desktop, pid) = start(DRAWN, options, env);
         wait_for("the drawing", || desktop.read_text(None).ok()?.contains("Score").then_some(()));
         (desktop, pid)
+    }
+
+    /// Runs an app that draws with the given GTK renderer, and uses it by its image.
+    fn check_gpu(options: Options, renderer: &str) {
+        let config = Config { x11: true, gpu: true, ..Default::default() };
+        let env = [("GSK_RENDERER", renderer), ("GTK_A11Y", "none")];
+        let (mut desktop, pid) = launch_with(config, DRAWN, options, &env);
+        if !desktop.compositor.uses_gpu() {
+            eprintln!("skipped: this computer has no usable GPU");
+            return;
+        }
+        wait_for("the drawing", || desktop.read_text(None).ok()?.contains("Score").then_some(()));
+        assert!(desktop.window(None).unwrap().gpu_buffer);
+        desktop.click_text(None, "start game", None, Button::Left, 1).unwrap();
+        wait_for_output(&mut desktop, pid, "clicked start");
+    }
+
+    #[test]
+    fn opengl_apps_draw_on_the_gpu() {
+        check_gpu(Options::default(), "gl");
+    }
+
+    #[test]
+    fn vulkan_apps_draw_on_the_gpu() {
+        check_gpu(Options::default(), "vulkan");
+    }
+
+    #[test]
+    fn sandboxed_apps_draw_on_the_gpu_if_allowed() {
+        check_gpu(Options { sandbox: true, allow_gpu: true, ..Default::default() }, "gl");
     }
 
     fn wait_for_output(desktop: &mut Desktop, pid: u32, text: &str) {

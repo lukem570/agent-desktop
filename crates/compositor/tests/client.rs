@@ -25,7 +25,7 @@ use wayland_protocols::xdg::shell::client::{
     xdg_toplevel, xdg_toplevel::XdgToplevel, xdg_wm_base, xdg_wm_base::XdgWmBase,
 };
 
-const SCREEN: Config = Config { width: 400, height: 300, x11: false };
+const SCREEN: Config = Config { width: 400, height: 300, x11: false, gpu: false };
 const WINDOW: (i32, i32) = (200, 100);
 const COLOR: [u8; 3] = [200, 30, 60];
 const BACKGROUND: [u8; 3] = [38, 38, 38];

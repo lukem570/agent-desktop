@@ -106,7 +106,9 @@ Then check the result with `list_widgets`: each control needs a role and a name.
   To test the X11 version, set `GDK_BACKEND=x11`, `QT_QPA_PLATFORM=xcb` or
   `SDL_VIDEODRIVER=x11` in `env`.
 - Sound is discarded, and desktop notifications fail.
-- There is no GPU access. OpenGL apps draw on the CPU and are slower.
+- Apps can use the GPU only if the server instructions say so. Otherwise OpenGL
+  apps draw on the CPU, which is slower, and Vulkan apps can fail to start. In the
+  sandbox, the GPU needs the server option `--allow-gpu`.
 - Reading text needs the `tesseract` program. Text in other languages than
   English needs the server option `--ocr-language`.
 - The mouse cursor is not in screenshots.

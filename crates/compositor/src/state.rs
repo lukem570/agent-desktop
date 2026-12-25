@@ -5,15 +5,8 @@ use std::{os::fd::OwnedFd, time::Instant};
 use anyhow::{Context, Result, anyhow, ensure};
 use smithay::{
     backend::{
-        allocator::Fourcc,
         input::{Axis, AxisSource, ButtonState, KeyState},
-        renderer::{
-            Bind, ExportMem, Offscreen,
-            damage::OutputDamageTracker,
-            element::surface::WaylandSurfaceRenderElement,
-            pixman::PixmanRenderer,
-            utils::{on_commit_buffer_handler, with_renderer_surface_state},
-        },
+        renderer::utils::{on_commit_buffer_handler, with_renderer_surface_state},
     },
     delegate_compositor, delegate_data_device, delegate_output, delegate_primary_selection,
     delegate_seat, delegate_shm, delegate_single_pixel_buffer, delegate_viewporter,
@@ -31,7 +24,6 @@ use smithay::{
     output::{Mode, Output, PhysicalProperties, Subpixel},
     reexports::{
         calloop::{LoopHandle, LoopSignal},
-        pixman,
         wayland_protocols::xdg::{
             decoration::zv1::server::zxdg_toplevel_decoration_v1::Mode as DecorationMode,
             shell::server::xdg_toplevel,
@@ -48,9 +40,11 @@ use smithay::{
     wayland::{
         buffer::BufferHandler,
         compositor::{
-            CompositorClientState, CompositorHandler, CompositorState, get_parent,
-            is_sync_subsurface, with_states,
+            CompositorClientState, CompositorHandler, CompositorState, add_pre_commit_hook,
+            get_parent, is_sync_subsurface, with_states,
         },
+        dmabuf::{DmabufState, get_dmabuf},
+        drm_syncobj::DrmSyncobjState,
         output::{OutputHandler, OutputManagerState},
         seat::WaylandFocus,
         selection::{
@@ -76,6 +70,7 @@ use smithay::{
 
 use crate::{
     Config, PopupInfo, Screenshot, WindowInfo,
+    gpu::{Gpu, ScreenRenderer},
     keys::{Key, KeyTable, LAYOUT},
     x11::{KeyboardFocus, X11},
 };
@@ -119,7 +114,9 @@ pub(crate) struct State {
     pub toplevels: Vec<Toplevel>,
     next_id: u64,
 
-    renderer: PixmanRenderer,
+    pub renderer: ScreenRenderer,
+    pub dmabuf: DmabufState,
+    pub syncobj: Option<DrmSyncobjState>,
     keys: KeyTable,
 }
 
@@ -158,6 +155,19 @@ impl State {
         let mut space = Space::default();
         space.map_output(&output, (0, 0));
 
+        let gpu = if config.gpu {
+            Gpu::open(&display).unwrap_or_else(|error| {
+                tracing::warn!("apps will draw on the CPU: could not use the GPU: {error:#}");
+                None
+            })
+        } else {
+            None
+        };
+        let (renderer, dmabuf, syncobj) = match gpu {
+            Some(gpu) => (gpu.renderer, gpu.dmabuf, gpu.syncobj),
+            None => (ScreenRenderer::cpu()?, DmabufState::new(), None),
+        };
+
         Ok(Self {
             start: Instant::now(),
             compositor: CompositorState::new::<Self>(&display),
@@ -178,13 +188,19 @@ impl State {
             popup_grab: None,
             toplevels: Vec::new(),
             next_id: 1,
-            renderer: PixmanRenderer::new().context("could not create the renderer")?,
+            renderer,
+            dmabuf,
+            syncobj,
             keys: KeyTable::new()?,
             display,
             signal,
             handle,
             x11: None,
         })
+    }
+
+    pub fn uses_gpu(&self) -> bool {
+        matches!(self.renderer, ScreenRenderer::Gpu(_))
     }
 
     fn time(&self) -> u32 {
@@ -270,6 +286,7 @@ impl State {
                     width: geometry.size.w,
                     height: geometry.size.h,
                     focused: focus.as_ref() == Some(&*surface),
+                    gpu_buffer: has_gpu_buffer(&surface),
                     pid: entry.pid,
                 })
             })
@@ -609,36 +626,16 @@ impl State {
     // Output
 
     pub fn screenshot(&mut self) -> Result<Screenshot> {
-        let size = (self.size.w, self.size.h);
-        let mut image: pixman::Image<'static, 'static> =
-            self.renderer.create_buffer(Fourcc::Argb8888, size.into())?;
-        let mut target = self.renderer.bind(&mut image)?;
-        let mut damage = OutputDamageTracker::from_output(&self.output);
-        smithay::desktop::space::render_output::<
-            _,
-            WaylandSurfaceRenderElement<PixmanRenderer>,
-            _,
-            _,
-        >(
-            &self.output,
-            &mut self.renderer,
-            &mut target,
-            1.0,
-            0,
-            [&self.space],
-            &[],
-            &mut damage,
-            [0.15, 0.15, 0.15, 1.0],
-        )
-        .map_err(|error| anyhow!("rendering failed: {error}"))?;
-
-        let region = Rectangle::from_size(size.into());
-        let mapping = self.renderer.copy_framebuffer(&target, region, Fourcc::Argb8888)?;
-        let pixels = self.renderer.map_texture(&mapping)?;
-        // ARGB8888 is stored as B, G, R, A in memory.
-        let rgb = pixels.as_chunks::<4>().0.iter().flat_map(|p| [p[2], p[1], p[0]]).collect();
-        Ok(Screenshot { width: size.0 as u32, height: size.1 as u32, rgb })
+        let pixels = self.renderer.draw(&self.output, &self.space)?;
+        let rgb = pixels.as_chunks::<4>().0.iter().flat_map(|p| [p[0], p[1], p[2]]).collect();
+        Ok(Screenshot { width: self.size.w as u32, height: self.size.h as u32, rgb })
     }
+}
+
+fn has_gpu_buffer(surface: &WlSurface) -> bool {
+    let is_dmabuf = |buffer: &WlBuffer| get_dmabuf(buffer).is_ok();
+    with_renderer_surface_state(surface, |state| state.buffer().is_some_and(|b| is_dmabuf(b)))
+        .unwrap_or(false)
 }
 
 // Protocol handlers
@@ -659,6 +656,10 @@ impl CompositorHandler for State {
             Some(data) => &data.compositor_state,
             None => &client.get_data::<ClientState>().unwrap().compositor,
         }
+    }
+
+    fn new_surface(&mut self, surface: &WlSurface) {
+        add_pre_commit_hook::<Self, _>(surface, |state, _, surface| state.wait_for_gpu(surface));
     }
 
     fn commit(&mut self, surface: &WlSurface) {

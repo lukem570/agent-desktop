@@ -9,10 +9,10 @@ license.workspace = true
 [dependencies]
 anyhow.workspace = true
 png.workspace = true
+rustix.workspace = true
 smithay.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
 wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client"] }
-rustix = { workspace = true, features = ["fs"] }

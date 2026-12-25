@@ -126,6 +126,8 @@ pub struct Options {
     /// Directories that sandboxed apps can write to.
     pub allow_write: Vec<PathBuf>,
     pub allow_network: bool,
+    /// Whether sandboxed apps can use the GPU.
+    pub allow_gpu: bool,
 }
 
 /// Private directories and a private D-Bus daemon. Dropping it deletes and stops them.
@@ -146,8 +148,9 @@ pub struct Session {
 impl Session {
     pub fn create(mut options: Options) -> Result<Self> {
         ensure!(
-            options.sandbox || (options.allow_write.is_empty() && !options.allow_network),
-            "--allow-write and --allow-network need --sandbox"
+            options.sandbox
+                || (options.allow_write.is_empty() && !options.allow_network && !options.allow_gpu),
+            "--allow-write, --allow-network and --allow-gpu need --sandbox"
         );
         options.temp_settings |= options.sandbox;
         for path in &mut options.allow_write {
@@ -432,6 +435,11 @@ impl Session {
         {
             add(&bind("--ro-bind", cwd).each_ref().map(|word| word.as_os_str()));
         }
+        if self.options.allow_gpu {
+            for path in gpu_devices() {
+                add(&bind("--dev-bind-try", &path).each_ref().map(|word| word.as_os_str()));
+            }
+        }
         let own = std::iter::once(&self.runtime_dir).chain(&self.settings_dir);
         for path in own.chain(&self.options.allow_write) {
             add(&bind("--bind", path).each_ref().map(|word| word.as_os_str()));
@@ -465,6 +473,18 @@ impl Drop for Session {
     fn drop(&mut self) {
         self.close();
     }
+}
+
+/// The files that drivers use to reach the GPU.
+fn gpu_devices() -> Vec<PathBuf> {
+    let mut devices = vec![PathBuf::from("/dev/dri")];
+    let files = fs::read_dir("/dev").into_iter().flatten().flatten();
+    devices.extend(
+        files
+            .filter(|file| file.file_name().to_string_lossy().starts_with("nvidia"))
+            .map(|file| file.path()),
+    );
+    devices
 }
 
 const APPARMOR: &str = "/sys/kernel/security";

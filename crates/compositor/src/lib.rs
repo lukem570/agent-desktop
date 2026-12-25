@@ -5,6 +5,7 @@
 //! drawn in memory and read with [`Compositor::screenshot`], and all input comes
 //! from the methods of [`Compositor`].
 
+mod gpu;
 mod keys;
 mod state;
 mod x11;
@@ -39,6 +40,8 @@ use state::{ClientState, State};
 pub const MAX_SIZE: u32 = 8192;
 
 const FRAME: Duration = Duration::from_millis(16);
+/// How often memory of deleted GPU buffers is freed.
+const CLEANUP: Duration = Duration::from_secs(1);
 const REPLY_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The virtual screen. Its size is in pixels.
@@ -48,11 +51,13 @@ pub struct Config {
     pub height: u32,
     /// Whether to start XWayland for X11 apps. Needs the `Xwayland` program.
     pub x11: bool,
+    /// Whether apps may use the GPU. Without a usable GPU, this changes nothing.
+    pub gpu: bool,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Self { width: 1280, height: 800, x11: false }
+        Self { width: 1280, height: 800, x11: false, gpu: false }
     }
 }
 
@@ -67,6 +72,8 @@ pub struct WindowInfo {
     pub width: i32,
     pub height: i32,
     pub focused: bool,
+    /// Whether the app drew the window into GPU memory.
+    pub gpu_buffer: bool,
     /// Process id of the app.
     pub pid: Option<u32>,
     /// Open menus and other popups of the window.
@@ -134,6 +141,7 @@ pub struct Compositor {
     socket_name: String,
     config: Config,
     x11_display: Option<u32>,
+    uses_gpu: bool,
 }
 
 impl Compositor {
@@ -166,7 +174,8 @@ impl Compositor {
             thread::Builder::new().name("compositor".into()).spawn(move || {
                 match setup(path, &config, receiver) {
                     Ok((mut event_loop, mut state)) => {
-                        let _ = ready.send(Ok(state.x11.as_ref().map(|x11| x11.display)));
+                        let x11_display = state.x11.as_ref().map(|x11| x11.display);
+                        let _ = ready.send(Ok((x11_display, state.uses_gpu())));
                         let result = event_loop.run(None, &mut state, |state| {
                             if let Err(error) = state.display.flush_clients() {
                                 tracing::warn!("could not flush clients: {error}");
@@ -182,9 +191,9 @@ impl Compositor {
                     }
                 }
             })?;
-        let x11_display =
+        let (x11_display, uses_gpu) =
             started.recv().context("the compositor thread stopped during startup")??;
-        Ok(Self { commands, thread: Some(thread), socket_name, config, x11_display })
+        Ok(Self { commands, thread: Some(thread), socket_name, config, x11_display, uses_gpu })
     }
 
     /// File name of the socket: the value of `WAYLAND_DISPLAY` for apps whose
@@ -197,6 +206,11 @@ impl Compositor {
     /// X11 is off or did not start.
     pub fn x11_display(&self) -> Option<u32> {
         self.x11_display
+    }
+
+    /// Whether apps can draw on the GPU.
+    pub fn uses_gpu(&self) -> bool {
+        self.uses_gpu
     }
 
     pub fn config(&self) -> Config {
@@ -363,6 +377,13 @@ fn setup(
         .insert_source(Timer::from_duration(FRAME), |_, _, state| {
             state.frame();
             TimeoutAction::ToDuration(FRAME)
+        })
+        .map_err(|error| anyhow!("{error}"))?;
+
+    handle
+        .insert_source(Timer::from_duration(CLEANUP), |_, _, state| {
+            state.renderer.clean_up();
+            TimeoutAction::ToDuration(CLEANUP)
         })
         .map_err(|error| anyhow!("{error}"))?;
 

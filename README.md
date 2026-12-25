@@ -15,6 +15,7 @@ agent-desktop gives an agent such as Claude its own invisible Wayland desktop. I
 - **Clicks by name, not by guesswork.** "Click the Save button" works through the accessibility tree, even after the layout changes.
 - **Handles custom-drawn apps too.** For games and canvas apps, it reads text and finds buttons in the image itself.
 - **Knows when to look.** The agent can wait for a window, a widget or some text to appear or go away, instead of taking screenshot after screenshot.
+- **GPU apps included.** OpenGL and Vulkan apps draw on your graphics card, and screenshots show the result.
 - **Optional sandbox.** Run apps with read-only files and no network.
 
 ## Quick start
@@ -95,6 +96,7 @@ Every server gets its own screen, X server, D-Bus session and runtime directory.
 | App settings | ⚠️ yours | temporary | temporary |
 | Your files | ⚠️ writable | ⚠️ writable | read-only |
 | Network | yes | yes | blocked |
+| GPU | yes | yes | blocked |
 
 > [!WARNING]
 > By default, apps can change your real settings and files, as if you had started them yourself. Even in the sandbox, apps can still *read* your files.
@@ -109,6 +111,8 @@ Every server gets its own screen, X server, D-Bus session and runtime directory.
 | `--sandbox` | Read-only files and no network; includes `--temp-settings` |
 | `--allow-write DIR` | Let sandboxed apps write to a directory; can be repeated |
 | `--allow-network` | Let sandboxed apps use the network |
+| `--allow-gpu` | Let sandboxed apps use the GPU |
+| `--no-gpu` | Turn off GPU support, for example to test an app on a computer without a GPU |
 | `--ocr-language LANG` | Language of the text on screen, as a Tesseract code; `eng` by default |
 
 Set `RUST_LOG=debug` for more logs, which go to stderr.
@@ -117,7 +121,6 @@ Set `RUST_LOG=debug` for more logs, which go to stderr.
 
 ## What doesn't work yet
 
-- GPU rendering; OpenGL apps are drawn on the CPU
 - Typing characters outside the US keyboard layout, though `set_widget_text` accepts any text in most apps
 
 See [PROGRESS.md](PROGRESS.md) for what is done and what is planned.
@@ -137,7 +140,7 @@ The compositor is also usable on its own as a Rust library:
 ```rust
 use agent_desktop_compositor::{Button, Compositor, Config};
 
-let compositor = Compositor::start(Config { width: 1280, height: 800, x11: false })?;
+let compositor = Compositor::start(Config { width: 1280, height: 800, x11: false, gpu: false })?;
 // Start an app with WAYLAND_DISPLAY set to compositor.socket_name(), then:
 compositor.click(100.0, 200.0, Button::Left, 1)?;
 compositor.type_text("hello")?;

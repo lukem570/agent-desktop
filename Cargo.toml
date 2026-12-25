@@ -20,7 +20,7 @@ rustix = { version = "1", features = ["fs", "process"] }
 rmcp = { version = "3.17", features = ["server", "macros", "transport-io"] }
 serde = { version = "1", features = ["derive"] }
 # After 0.7.1, for a fix: X11 apps could paste the text of a Wayland app only once.
-smithay = { git = "https://github.com/Smithay/smithay.git", rev = "ae6c51ba", default-features = false, features = ["desktop", "renderer_pixman", "wayland_frontend", "xwayland"] }
+smithay = { git = "https://github.com/Smithay/smithay.git", rev = "ae6c51ba", default-features = false, features = ["backend_drm", "backend_egl", "desktop", "renderer_gl", "renderer_pixman", "wayland_frontend", "xwayland"] }
 tempfile = "3"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "io-std", "signal", "time"] }
 tracing = "0.1"

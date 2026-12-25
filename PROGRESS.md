@@ -1,7 +1,7 @@
 # agent-desktop progress
 
 Author: Luke
-Date: 2026-12-24
+Date: 2026-12-25
 
 ## Definitions
 
@@ -11,6 +11,7 @@ Date: 2026-12-24
 | AT-SPI | Assistive Technology Service Provider Interface. The Linux D-Bus interface that describes an app's widgets. |
 | Custom-drawn app | An app that draws its whole window as one image, without toolkit widgets. Examples: games, canvas apps and some egui apps. |
 | dconf | The database in which GNOME stores settings. |
+| `linux-dmabuf` | The Wayland protocol with which apps share images in GPU memory. |
 | OCR | Optical character recognition. It finds text in an image. |
 | Portal | A D-Bus service that shows dialogs, such as a file chooser, for an app. |
 | XWayland | An X server that shows X11 apps on a Wayland compositor. |
@@ -27,6 +28,7 @@ These sections list the work on agent-desktop. A checked box marks finished work
 | Custom-drawn apps | Finds text and controls in the screen image when an app has no widget tree. |
 | Waiting | Replaces repeated screenshots with calls that wait for a condition. |
 | X11 apps | Runs apps that do not support Wayland. |
+| GPU apps | Shows apps that draw with OpenGL or Vulkan. |
 | Later | Lists work that has no planned order. |
 
 ## Basic compositor
@@ -137,6 +139,19 @@ Checked by hand with KWrite and VS Code. The tests use a GTK 4 app that opens la
 
 The tests use a Tk app and a Qt 6 app.
 
+## GPU apps
+
+- [x] Images in GPU memory (`linux-dmabuf`) from OpenGL and Vulkan apps
+- [x] The same for X11 apps
+- [x] Screen drawn on the GPU, or on the CPU if no GPU works
+- [x] Screenshots only of images that the GPU has finished
+- [x] Option that gives sandboxed apps the GPU (`--allow-gpu`)
+- [x] Option that turns off GPU support (`--no-gpu`)
+- [ ] Check with AMD and Intel GPUs
+- [ ] GPU tests in CI
+
+Checked by hand on an NVIDIA GPU with `es2gears`, `glxgears`, `vkcube`, Firefox and VS Code. The tests use a GTK 4 app. They pass without a check on computers that have no GPU.
+
 ## Later
 
 - [ ] A B testing to reduce cost and token usage
@@ -148,6 +163,5 @@ The tests use a Tk app and a Qt 6 app.
 - [ ] Held keys and key repeat
 - [ ] Touch input
 - [ ] Output scale and screen resize while running
-- [ ] GPU buffers (`linux-dmabuf`) for OpenGL and Vulkan apps
 - [ ] Several virtual screens in one server
 - [ ] Video recording

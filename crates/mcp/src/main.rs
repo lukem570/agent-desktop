@@ -34,6 +34,8 @@ Serves the Model Context Protocol on stdin and stdout.
                        includes --temp-settings
   --allow-write DIR    let sandboxed apps write to DIR; can be repeated
   --allow-network      let sandboxed apps use the network
+  --allow-gpu          let sandboxed apps use the GPU
+  --no-gpu             turn off support for the GPU
   --ocr-language LANG  language of text on the screen, as a Tesseract code
                        (default eng)
   --help               show this text
@@ -43,6 +45,7 @@ Serves the Model Context Protocol on stdin and stdout.
 async fn main() -> Result<()> {
     let mut config = Config { x11: true, ..Default::default() };
     let mut options = Options::default();
+    let mut gpu = true;
     let mut ocr_language = "eng".to_owned();
     let mut args = env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -59,6 +62,8 @@ async fn main() -> Result<()> {
                 ocr_language = args.next().context("--ocr-language needs a value")?;
             }
             "--allow-network" => options.allow_network = true,
+            "--allow-gpu" => options.allow_gpu = true,
+            "--no-gpu" => gpu = false,
             "--help" | "-h" => {
                 println!("{USAGE}");
                 return Ok(());
@@ -72,9 +77,13 @@ async fn main() -> Result<()> {
     }
 
     // stdout carries the protocol, so logs go to stderr.
-    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("warn"));
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| {
+        // Smithay warns that it does not control the monitors, which is always so here.
+        EnvFilter::new("warn,smithay::backend::drm=error")
+    });
     tracing_subscriber::fmt().with_env_filter(filter).with_writer(std::io::stderr).init();
 
+    config.gpu = gpu && (options.allow_gpu || !options.sandbox);
     // The session is dropped, and so cleaned up, if a later step fails.
     let mut session = Session::create(options)?;
     let compositor = Compositor::start_at(config, &session.wayland_socket())?;
@@ -111,5 +120,6 @@ fn parse_size(size: &str) -> Result<Config> {
         width: width.parse().context("invalid width")?,
         height: height.parse().context("invalid height")?,
         x11: true,
+        gpu: false,
     })
 }
