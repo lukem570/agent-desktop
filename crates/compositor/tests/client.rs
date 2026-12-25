@@ -25,7 +25,7 @@ use wayland_protocols::xdg::shell::client::{
     xdg_toplevel, xdg_toplevel::XdgToplevel, xdg_wm_base, xdg_wm_base::XdgWmBase,
 };
 
-const SCREEN: Config = Config { width: 400, height: 300 };
+const SCREEN: Config = Config { width: 400, height: 300, x11: false };
 const WINDOW: (i32, i32) = (200, 100);
 const COLOR: [u8; 3] = [200, 30, 60];
 const BACKGROUND: [u8; 3] = [38, 38, 38];
@@ -258,8 +258,8 @@ fn menu_returns_the_focus_when_it_closes() {
 
 #[test]
 fn rejects_bad_screen_sizes() {
-    assert!(Compositor::start(Config { width: 0, height: 100 }).is_err());
-    assert!(Compositor::start(Config { width: 100, height: 100_000 }).is_err());
+    assert!(Compositor::start(Config { width: 0, ..SCREEN }).is_err());
+    assert!(Compositor::start(Config { height: 100_000, ..SCREEN }).is_err());
 }
 
 impl Dispatch<WlRegistry, GlobalListContents> for Client {

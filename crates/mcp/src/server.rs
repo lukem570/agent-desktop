@@ -209,6 +209,7 @@ impl Desktop {
     pub fn shut_down(&mut self) {
         self.apps.stop_all();
         self.session.close();
+        self.compositor.stop();
     }
 }
 
@@ -965,9 +966,12 @@ mod tests {
 
     fn launch(app: &str, options: Options, env: &[(&str, &str)]) -> (Desktop, u32) {
         let mut session = Session::create(options).unwrap();
-        let compositor =
-            Compositor::start_at(Config::default(), &session.wayland_socket()).unwrap();
-        session.start_bus().unwrap();
+        let compositor = Compositor::start_at(
+            Config { x11: true, ..Default::default() },
+            &session.wayland_socket(),
+        )
+        .unwrap();
+        session.start_bus(compositor.x11_display()).unwrap();
         let mut desktop = Desktop {
             apps: Apps::default(),
             session,
@@ -1402,5 +1406,165 @@ mod tests {
         wait_for_output(&mut desktop, pid, "clicked Launch");
         desktop.set_widget_value(None, &name("Volume"), 65.0).unwrap();
         wait_for_output(&mut desktop, pid, "volume 65");
+    }
+
+    /// The test app is built with Tk, which has no Wayland support.
+    fn check_x11(options: Options) {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/x11.py");
+        let (mut desktop, pid) = start(path, options, &[]);
+        let window = desktop.window(None).unwrap();
+        assert_eq!((window.title.as_str(), window.focused), ("X11 app", true), "{window:?}");
+        assert!(window.pid.is_some());
+        let (left, top) = (window.x as f64, window.y as f64);
+
+        // The entry has the focus. Coordinates are those of the app.
+        wait_for_output(&mut desktop, pid, "ready\n");
+        desktop.compositor.type_text("Hello, X11!").unwrap();
+        wait_for_output(&mut desktop, pid, "text Hello, X11!\n");
+        desktop.compositor.click(left + 50.0, top + 75.0, Button::Left, 1).unwrap();
+        wait_for_output(&mut desktop, pid, "clicked 50 75\n");
+        desktop.compositor.scroll(left + 50.0, top + 75.0, 0, 1).unwrap();
+        wait_for_output(&mut desktop, pid, "scrolled\n");
+
+        // A menu belongs to its window, and is where the app put it.
+        desktop.compositor.click(left + 50.0, top + 75.0, Button::Right, 1).unwrap();
+        let menu = wait_for("the menu", || desktop.window(None).ok()?.popups.first().copied());
+        assert!((menu.x - window.x - 50).abs() < 5 && (menu.y - window.y - 75).abs() < 5);
+        assert_eq!(desktop.compositor.windows().unwrap().len(), 1);
+        desktop
+            .compositor
+            .click(menu.x as f64 + 20.0, menu.y as f64 + 12.0, Button::Left, 1)
+            .unwrap();
+        wait_for_output(&mut desktop, pid, "chose Copy\n");
+        wait_for("the menu to close", || {
+            desktop.window(None).unwrap().popups.is_empty().then_some(())
+        });
+
+        desktop.compositor.resize_window(window.id, 400, 300).unwrap();
+        wait_for_output(&mut desktop, pid, "size 400 300\n");
+        wait_for("the new size", || {
+            let window = desktop.window(None).unwrap();
+            ((window.width, window.height) == (400, 300)).then_some(())
+        });
+        desktop.compositor.close_window(window.id).unwrap();
+        wait_for("the window to close", || {
+            desktop.compositor.windows().unwrap().is_empty().then_some(())
+        });
+    }
+
+    #[test]
+    fn x11_apps_work() {
+        check_x11(Options::default());
+    }
+
+    #[test]
+    fn x11_apps_work_in_the_sandbox() {
+        check_x11(Options { sandbox: true, ..Default::default() });
+    }
+
+    #[test]
+    fn the_clipboard_works_between_x11_and_wayland() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/x11.py");
+        let (mut desktop, pid) = start(path, Options::default(), &[]);
+        let x11 = desktop.window(None).unwrap();
+        let (left, top) = (x11.x as f64, x11.y as f64);
+        wait_for_output(&mut desktop, pid, "ready\n");
+        desktop.compositor.click(left + 50.0, top + 75.0, Button::Right, 1).unwrap();
+        let menu = wait_for("the menu", || desktop.window(None).ok()?.popups.first().copied());
+        desktop
+            .compositor
+            .click(menu.x as f64 + 20.0, menu.y as f64 + 12.0, Button::Left, 1)
+            .unwrap();
+        wait_for_output(&mut desktop, pid, "chose Copy\n");
+
+        // From X11 to the text box of a Wayland app, and back with other text.
+        let Desktop { apps, session, .. } = &mut desktop;
+        apps.launch(session, "python3", &[WIDGETS.into()], None, &Default::default()).unwrap();
+        let wayland = wait_for("the Wayland app", || {
+            let windows = desktop.compositor.windows().unwrap();
+            windows.into_iter().find(|window| window.id != x11.id && window.focused)
+        });
+        let query = Query { role: Some("text box".into()), ..Default::default() };
+        wait_for("the text box", || {
+            desktop.click_widget(Some(wayland.id), &query, Button::Left, 1).ok()
+        });
+        desktop.compositor.press_key("ctrl+a").unwrap();
+        desktop.compositor.press_key("ctrl+v").unwrap();
+        wait_for("the text", || {
+            desktop.list_widgets(Some(wayland.id)).ok()?.contains("from X11").then_some(())
+        });
+        desktop.compositor.type_text(" and Wayland").unwrap();
+        desktop.compositor.press_key("ctrl+a").unwrap();
+        desktop.compositor.press_key("ctrl+c").unwrap();
+        // Only the focused app may set the clipboard, so let it handle the keys.
+        thread::sleep(Duration::from_millis(500));
+        desktop.compositor.focus_window(x11.id).unwrap();
+        for count in 1..=3 {
+            desktop.compositor.press_key("F5").unwrap();
+            wait_for_output(&mut desktop, pid, &"pasted from X11 and Wayland\n".repeat(count));
+        }
+    }
+
+    #[test]
+    fn widgets_of_x11_apps_can_be_clicked() {
+        let options = Options { temp_settings: true, ..Default::default() };
+        let env = [("GDK_BACKEND", "x11"), ("QT_QPA_PLATFORM", "xcb")];
+        let path = format!("{}/tests/controls_qt.py", env!("CARGO_MANIFEST_DIR"));
+        let (mut desktop, pid) = start(&path, options, &env);
+        for row in ["Row 30", "Row 0"] {
+            wait_for("the click", || desktop.click_widget(None, &name(row), Button::Left, 1).ok());
+            wait_for_output(&mut desktop, pid, &format!("clicked {row}\n"));
+        }
+    }
+
+    #[test]
+    fn the_x_server_starts_again_after_a_crash() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/x11.py");
+        let (mut desktop, _) = start(path, Options::default(), &[]);
+        let display = desktop.compositor.x11_display().unwrap();
+        // A server that stops at once would not be started again.
+        thread::sleep(Duration::from_millis(2100));
+        let pattern = format!("^Xwayland :{display} ");
+        let killed = std::process::Command::new("pkill").args(["-f", &pattern]).status().unwrap();
+        assert!(killed.success());
+        wait_for("the window to disappear", || {
+            desktop.compositor.windows().unwrap().is_empty().then_some(())
+        });
+        // Apps that start before the server is back fail.
+        wait_for("a new window", || {
+            let Desktop { apps, session, compositor, .. } = &mut desktop;
+            apps.launch(session, "python3", &[path.into()], None, &Default::default()).unwrap();
+            thread::sleep(Duration::from_secs(1));
+            (!compositor.windows().unwrap().is_empty()).then_some(())
+        });
+    }
+
+    fn check_dragging(backend: &str) {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/dragging.py");
+        let options = Options { temp_settings: true, ..Default::default() };
+        let (mut desktop, pid) = start(path, options, &[("GDK_BACKEND", backend)]);
+        let widget = |name: &str| {
+            wait_for("the label", || {
+                let query = Query { name: Some(name.into()), ..Default::default() };
+                Some(desktop.widgets(None).ok()?.2.find(&query).ok()?.rect.center())
+            })
+        };
+        let (from, to) = (widget("From"), widget("To"));
+        // An app that is busy can miss the first one.
+        wait_for("the drop", || {
+            desktop.compositor.drag(from, to).unwrap();
+            thread::sleep(Duration::from_millis(200));
+            desktop.apps.output(pid).unwrap().contains("dropped some text\n").then_some(())
+        });
+    }
+
+    #[test]
+    fn dragging_works_with_wayland() {
+        check_dragging("wayland");
+    }
+
+    #[test]
+    fn dragging_works_with_x11() {
+        check_dragging("x11");
     }
 }

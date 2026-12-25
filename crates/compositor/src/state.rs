@@ -20,7 +20,7 @@ use smithay::{
     delegate_xdg_decoration, delegate_xdg_shell,
     desktop::{
         PopupGrab, PopupKeyboardGrab, PopupKind, PopupManager, PopupPointerGrab, Space, Window,
-        WindowSurfaceType, find_popup_root_surface, get_popup_toplevel_coords,
+        WindowSurface, WindowSurfaceType, find_popup_root_surface, get_popup_toplevel_coords,
         utils::bbox_from_surface_tree,
     },
     input::{
@@ -30,7 +30,7 @@ use smithay::{
     },
     output::{Mode, Output, PhysicalProperties, Subpixel},
     reexports::{
-        calloop::LoopSignal,
+        calloop::{LoopHandle, LoopSignal},
         pixman,
         wayland_protocols::xdg::{
             decoration::zv1::server::zxdg_toplevel_decoration_v1::Mode as DecorationMode,
@@ -44,7 +44,7 @@ use smithay::{
             },
         },
     },
-    utils::{Logical, Point, Rectangle, SERIAL_COUNTER, Serial, Size, Transform},
+    utils::{IsAlive, Logical, Point, Rectangle, SERIAL_COUNTER, Serial, Size, Transform},
     wayland::{
         buffer::BufferHandler,
         compositor::{
@@ -52,11 +52,11 @@ use smithay::{
             is_sync_subsurface, with_states,
         },
         output::{OutputHandler, OutputManagerState},
+        seat::WaylandFocus,
         selection::{
-            SelectionHandler,
+            SelectionHandler, SelectionSource, SelectionTarget,
             data_device::{
-                ClientDndGrabHandler, DataDeviceHandler, DataDeviceState, ServerDndGrabHandler,
-                set_data_device_focus,
+                ClientDndGrabHandler, DataDeviceHandler, DataDeviceState, set_data_device_focus,
             },
             primary_selection::{
                 PrimarySelectionHandler, PrimarySelectionState, set_primary_focus,
@@ -71,24 +71,31 @@ use smithay::{
         single_pixel_buffer::SinglePixelBufferState,
         viewporter::ViewporterState,
     },
+    xwayland::XWaylandClientData,
 };
 
 use crate::{
     Config, PopupInfo, Screenshot, WindowInfo,
     keys::{Key, KeyTable, LAYOUT},
+    x11::{KeyboardFocus, X11},
 };
 
-/// A toplevel window, from the moment the client creates it.
-struct Toplevel {
+/// A toplevel window, from the moment the client creates it. X11 menus are here too.
+pub(crate) struct Toplevel {
     id: u64,
-    window: Window,
+    pub window: Window,
     /// Set once the client has attached its first buffer.
-    mapped: bool,
+    pub mapped: bool,
+    pub pid: Option<u32>,
+    /// Position and size of an X11 window before it filled the screen.
+    pub restore: Option<Rectangle<i32, Logical>>,
 }
 
 pub(crate) struct State {
     pub display: DisplayHandle,
     pub signal: LoopSignal,
+    pub handle: LoopHandle<'static, Self>,
+    pub x11: Option<X11>,
     start: Instant,
 
     compositor: CompositorState,
@@ -102,14 +109,14 @@ pub(crate) struct State {
     _viewporter: ViewporterState,
     _single_pixel: SinglePixelBufferState,
 
-    seat: Seat<Self>,
+    pub seat: Seat<Self>,
     output: Output,
-    size: Size<i32, Logical>,
-    space: Space<Window>,
+    pub size: Size<i32, Logical>,
+    pub space: Space<Window>,
     popups: PopupManager,
     /// The grab of the open menu, if there is one.
     popup_grab: Option<PopupGrab<Self>>,
-    toplevels: Vec<Toplevel>,
+    pub toplevels: Vec<Toplevel>,
     next_id: u64,
 
     renderer: PixmanRenderer,
@@ -117,7 +124,12 @@ pub(crate) struct State {
 }
 
 impl State {
-    pub fn new(display: DisplayHandle, signal: LoopSignal, config: &Config) -> Result<Self> {
+    pub fn new(
+        display: DisplayHandle,
+        signal: LoopSignal,
+        handle: LoopHandle<'static, Self>,
+        config: &Config,
+    ) -> Result<Self> {
         let size = Size::from((config.width as i32, config.height as i32));
 
         let mut seats = SeatState::new();
@@ -136,6 +148,7 @@ impl State {
                 subpixel: Subpixel::None,
                 make: "agent-desktop".into(),
                 model: "headless".into(),
+                serial_number: String::new(),
             },
         );
         let mode = Mode { size: (size.w, size.h).into(), refresh: 60_000 };
@@ -169,6 +182,8 @@ impl State {
             keys: KeyTable::new()?,
             display,
             signal,
+            handle,
+            x11: None,
         })
     }
 
@@ -198,7 +213,7 @@ impl State {
             return;
         }
         keyboard.unset_grab(self);
-        match grab.current_grab().filter(|root| root.is_alive()) {
+        match grab.current_grab().filter(|root| root.alive()) {
             Some(root) => keyboard.set_focus(self, Some(root), SERIAL_COUNTER.next_serial()),
             None => self.focus_top(),
         }
@@ -208,45 +223,64 @@ impl State {
 
     pub fn windows(&self) -> Vec<WindowInfo> {
         let focus = self.seat.get_keyboard().and_then(|keyboard| keyboard.current_focus());
-        let focus = focus.map(|surface| self.root_surface(surface));
+        let focus = focus.map(|focus| self.root_surface(focus.into()));
         // `Space` orders its elements bottom to top. Report the top one first.
         self.space
             .elements()
             .rev()
             .filter_map(|window| {
                 let entry = self.toplevels.iter().find(|t| t.mapped && t.window == *window)?;
-                let surface = window.toplevel()?.wl_surface();
+                if self.x11_parent(window).is_some() {
+                    return None;
+                }
+                let surface = window.wl_surface()?;
                 let geometry = self.space.element_geometry(window)?;
-                let (title, app_id) = with_states(surface, |states| {
-                    let data =
-                        states.data_map.get::<XdgToplevelSurfaceData>().unwrap().lock().unwrap();
-                    (data.title.clone(), data.app_id.clone())
-                });
-                let client = surface.client();
-                let credentials = client.and_then(|c| c.get_credentials(&self.display).ok());
-                let popups = PopupManager::popups_for_surface(surface).map(|(popup, location)| {
+                let (title, app_id) = match window.x11_surface() {
+                    Some(x11) => (x11.title(), x11.class()),
+                    None => with_states(&surface, |states| {
+                        let data = states.data_map.get::<XdgToplevelSurfaceData>().unwrap();
+                        let data = data.lock().unwrap();
+                        let text = |text: &Option<String>| text.clone().unwrap_or_default();
+                        (text(&data.title), text(&data.app_id))
+                    }),
+                };
+                let popups = PopupManager::popups_for_surface(&surface).map(|(popup, location)| {
                     let location = geometry.loc + location;
                     let mut size = popup.geometry().size;
                     if size.is_empty() {
                         // The client did not declare a geometry, so all of it counts.
                         size = bbox_from_surface_tree(popup.wl_surface(), (0, 0)).size;
                     }
-                    PopupInfo { x: location.x, y: location.y, width: size.w, height: size.h }
+                    Rectangle::new(location, size)
+                });
+                let popups = popups.chain(self.x11_popups(entry.id));
+                let popups = popups.map(|rect| PopupInfo {
+                    x: rect.loc.x,
+                    y: rect.loc.y,
+                    width: rect.size.w,
+                    height: rect.size.h,
                 });
                 Some(WindowInfo {
                     popups: popups.collect(),
                     id: entry.id,
-                    title: title.unwrap_or_default(),
-                    app_id: app_id.unwrap_or_default(),
+                    title,
+                    app_id,
                     x: geometry.loc.x,
                     y: geometry.loc.y,
                     width: geometry.size.w,
                     height: geometry.size.h,
-                    focused: focus.as_ref() == Some(surface),
-                    pid: credentials.and_then(|c| c.pid.try_into().ok()),
+                    focused: focus.as_ref() == Some(&*surface),
+                    pid: entry.pid,
                 })
             })
             .collect()
+    }
+
+    fn x11_popups(&self, id: u64) -> impl Iterator<Item = Rectangle<i32, Logical>> {
+        self.space
+            .elements()
+            .filter(move |w| self.x11_parent(w).is_some_and(|parent| parent.id == id))
+            .filter_map(|w| self.space.element_geometry(w))
     }
 
     fn window(&self, id: u64) -> Result<Window> {
@@ -264,7 +298,10 @@ impl State {
     }
 
     pub fn close_window(&mut self, id: u64) -> Result<()> {
-        self.window(id)?.toplevel().unwrap().send_close();
+        match self.window(id)?.underlying_surface() {
+            WindowSurface::Wayland(toplevel) => toplevel.send_close(),
+            WindowSurface::X11(x11) => x11.close()?,
+        }
         Ok(())
     }
 
@@ -275,7 +312,19 @@ impl State {
             crate::MAX_SIZE
         );
         let window = self.window(id)?;
-        let toplevel = window.toplevel().unwrap();
+        let toplevel = match window.underlying_surface() {
+            WindowSurface::Wayland(toplevel) => toplevel,
+            WindowSurface::X11(x11) => {
+                let _ = x11.set_maximized(false);
+                let _ = x11.set_fullscreen(false);
+                if let Some(entry) = self.toplevels.iter_mut().find(|t| t.id == id) {
+                    entry.restore = None;
+                }
+                let size = (width as i32, height as i32).into();
+                self.place_x11(x11, Rectangle::new(x11.geometry().loc, size));
+                return Ok(());
+            }
+        };
         toplevel.with_pending_state(|state| {
             state.size = Some((width as i32, height as i32).into());
             state.states.unset(xdg_toplevel::State::Maximized);
@@ -288,6 +337,15 @@ impl State {
     fn focus(&mut self, window: Option<Window>) {
         if let Some(window) = &window {
             self.space.raise_element(window, true);
+            self.raise_x11(window);
+            // Menus stay above their window.
+            let id = self.toplevels.iter().find(|t| t.window == *window).map(|t| t.id);
+            let is_menu = |w: &&Window| self.x11_parent(w).is_some_and(|p| Some(p.id) == id);
+            let menus: Vec<_> = self.space.elements().filter(is_menu).cloned().collect();
+            for menu in menus {
+                self.space.raise_element(&menu, false);
+                self.raise_x11(&menu);
+            }
         } else {
             for window in self.space.elements() {
                 window.set_activated(false);
@@ -300,9 +358,14 @@ impl State {
                 toplevel.send_pending_configure();
             }
         }
-        let surface = window.and_then(|w| w.toplevel().map(|t| t.wl_surface().clone()));
+        let focus = window.as_ref().and_then(KeyboardFocus::of);
         let keyboard = self.seat.get_keyboard().unwrap();
-        keyboard.set_focus(self, surface, SERIAL_COUNTER.next_serial());
+        keyboard.set_focus(self, focus, SERIAL_COUNTER.next_serial());
+        if let Some(x11) = window.as_ref().and_then(|window| window.x11_surface()) {
+            // Keys take another way to the X server than the focus, and must not be
+            // first. An answer to any request shows that it has handled the focus.
+            let _ = x11.get_client_pid();
+        }
     }
 
     /// Fills the output with the window, or gives the window back its own size.
@@ -339,18 +402,19 @@ impl State {
         }
     }
 
-    fn map_or_configure(&mut self, surface: &WlSurface) {
+    pub fn map_or_configure(&mut self, surface: &WlSurface) {
         let Some(index) = self
             .toplevels
             .iter()
-            .position(|t| t.window.toplevel().is_some_and(|t| t.wl_surface() == surface))
+            .position(|t| t.window.wl_surface().is_some_and(|s| *s == *surface))
         else {
             return;
         };
         let entry = &mut self.toplevels[index];
         entry.window.on_commit();
-        let toplevel = entry.window.toplevel().unwrap();
-        if !toplevel.is_initial_configure_sent() {
+        if let Some(toplevel) = entry.window.toplevel()
+            && !toplevel.is_initial_configure_sent()
+        {
             toplevel.send_configure();
             return;
         }
@@ -360,11 +424,17 @@ impl State {
         let window = entry.window.clone();
         if has_buffer && !entry.mapped {
             entry.mapped = true;
-            let size = window.geometry().size;
-            let x = ((self.size.w - size.w) / 2).max(0);
-            let y = ((self.size.h - size.h) / 2).max(0);
-            self.space.map_element(window.clone(), (x, y), true);
-            self.focus(Some(window));
+            // X11 apps already know their position.
+            let position = match window.x11_surface() {
+                Some(x11) => x11.geometry().loc,
+                None => self.centered(window.geometry().size),
+            };
+            self.space.map_element(window.clone(), position, false);
+            if self.x11_parent(&window).is_some() {
+                self.raise_x11(&window);
+            } else {
+                self.focus(Some(window));
+            }
         } else if !has_buffer && entry.mapped {
             entry.mapped = false;
             self.space.unmap_elem(&window);
@@ -372,9 +442,35 @@ impl State {
         }
     }
 
-    fn focus_top(&mut self) {
-        let top = self.space.elements().next_back().cloned();
+    /// The position of a new window.
+    pub fn centered(&self, size: Size<i32, Logical>) -> Point<i32, Logical> {
+        let x = ((self.size.w - size.w) / 2).max(0);
+        let y = ((self.size.h - size.h) / 2).max(0);
+        (x, y).into()
+    }
+
+    pub fn focus_top(&mut self) {
+        let top = self.space.elements().rev().find(|w| self.x11_parent(w).is_none()).cloned();
         self.focus(top);
+    }
+
+    pub fn add_toplevel(&mut self, window: Window, pid: Option<u32>) {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.toplevels.push(Toplevel { id, window, mapped: false, pid, restore: None });
+    }
+
+    pub fn remove_toplevel(&mut self, is_it: impl Fn(&Toplevel) -> bool) {
+        let Some(index) = self.toplevels.iter().position(is_it) else { return };
+        let had_parent = self.x11_parent(&self.toplevels[index].window).is_some();
+        let entry = self.toplevels.remove(index);
+        if entry.mapped {
+            self.space.unmap_elem(&entry.window);
+            // A closed menu does not change which window is in front.
+            if !had_parent {
+                self.focus_top();
+            }
+        }
     }
 
     fn place_popup(&self, popup: &PopupSurface, positioner: PositionerState) {
@@ -433,7 +529,10 @@ impl State {
         if pressed && !pointer.is_grabbed() {
             let window =
                 self.space.element_under(pointer.current_location()).map(|(w, _)| w.clone());
-            self.focus(window);
+            // X11 menus work without focus.
+            if window.as_ref().is_none_or(|window| self.x11_parent(window).is_none()) {
+                self.focus(window);
+            }
         }
         let event = ButtonEvent {
             serial: SERIAL_COUNTER.next_serial(),
@@ -556,7 +655,10 @@ impl CompositorHandler for State {
     }
 
     fn client_compositor_state<'a>(&self, client: &'a Client) -> &'a CompositorClientState {
-        &client.get_data::<ClientState>().unwrap().compositor
+        match client.get_data::<XWaylandClientData>() {
+            Some(data) => &data.compositor_state,
+            None => &client.get_data::<ClientState>().unwrap().compositor,
+        }
     }
 
     fn commit(&mut self, surface: &WlSurface) {
@@ -575,7 +677,7 @@ impl CompositorHandler for State {
         // A subsurface or popup changes the bounds of the window it belongs to.
         let root = self.root_surface(surface.clone());
         if let Some(window) =
-            self.space.elements().find(|w| w.toplevel().is_some_and(|t| *t.wl_surface() == root))
+            self.space.elements().find(|w| w.wl_surface().is_some_and(|surface| *surface == root))
         {
             window.on_commit();
         }
@@ -589,25 +691,14 @@ impl XdgShellHandler for State {
 
     fn new_toplevel(&mut self, surface: ToplevelSurface) {
         surface.with_pending_state(|state| state.bounds = Some(self.size));
-        let id = self.next_id;
-        self.next_id += 1;
-        self.toplevels.push(Toplevel {
-            id,
-            window: Window::new_wayland_window(surface),
-            mapped: false,
-        });
+        let client = surface.wl_surface().client();
+        let credentials = client.and_then(|c| c.get_credentials(&self.display).ok());
+        let pid = credentials.and_then(|c| c.pid.try_into().ok());
+        self.add_toplevel(Window::new_wayland_window(surface), pid);
     }
 
     fn toplevel_destroyed(&mut self, surface: ToplevelSurface) {
-        let Some(index) = self.toplevels.iter().position(|t| t.window.toplevel() == Some(&surface))
-        else {
-            return;
-        };
-        let entry = self.toplevels.remove(index);
-        if entry.mapped {
-            self.space.unmap_elem(&entry.window);
-            self.focus_top();
-        }
+        self.remove_toplevel(|t| t.window.toplevel() == Some(&surface));
     }
 
     fn new_popup(&mut self, surface: PopupSurface, positioner: PositionerState) {
@@ -633,7 +724,7 @@ impl XdgShellHandler for State {
             return;
         };
         let seat = self.seat.clone();
-        let grab = match self.popups.grab_popup(root, kind, &seat, serial) {
+        let grab = match self.popups.grab_popup(KeyboardFocus::Wayland(root), kind, &seat, serial) {
             Ok(grab) => grab,
             Err(error) => {
                 tracing::debug!("popup grab refused: {error}");
@@ -685,7 +776,7 @@ impl XdgDecorationHandler for State {
 }
 
 impl SeatHandler for State {
-    type KeyboardFocus = WlSurface;
+    type KeyboardFocus = KeyboardFocus;
     type PointerFocus = WlSurface;
     type TouchFocus = WlSurface;
 
@@ -693,9 +784,9 @@ impl SeatHandler for State {
         &mut self.seats
     }
 
-    fn focus_changed(&mut self, seat: &Seat<Self>, focused: Option<&WlSurface>) {
+    fn focus_changed(&mut self, seat: &Seat<Self>, focused: Option<&KeyboardFocus>) {
         // Only the focused client may use the clipboard.
-        let client = focused.and_then(|surface| self.display.get_client(surface.id()).ok());
+        let client = focused.and_then(|f| self.display.get_client(f.surface().id()).ok());
         set_data_device_focus(&self.display, seat, client.clone());
         set_primary_focus(&self.display, seat, client);
     }
@@ -704,25 +795,43 @@ impl SeatHandler for State {
 }
 
 impl DataDeviceHandler for State {
-    fn data_device_state(&self) -> &DataDeviceState {
-        &self.data_device
+    fn data_device_state(&mut self) -> &mut DataDeviceState {
+        &mut self.data_device
     }
 }
 
 impl PrimarySelectionHandler for State {
-    fn primary_selection_state(&self) -> &PrimarySelectionState {
-        &self.primary_selection
+    fn primary_selection_state(&mut self) -> &mut PrimarySelectionState {
+        &mut self.primary_selection
     }
 }
 
 impl SelectionHandler for State {
     type SelectionUserData = ();
+
+    fn new_selection(
+        &mut self,
+        target: SelectionTarget,
+        source: Option<SelectionSource>,
+        _seat: Seat<Self>,
+    ) {
+        self.offer_to_x11(target, source.map(|source| source.mime_types()));
+    }
+
+    // Only X11 apps set a selection through the compositor.
+    fn send_selection(
+        &mut self,
+        target: SelectionTarget,
+        mime_type: String,
+        fd: OwnedFd,
+        _seat: Seat<Self>,
+        _: &(),
+    ) {
+        self.read_from_x11(target, mime_type, fd);
+    }
 }
 
 impl ClientDndGrabHandler for State {}
-impl ServerDndGrabHandler for State {
-    fn send(&mut self, _mime_type: String, _fd: OwnedFd, _seat: Seat<Self>) {}
-}
 
 impl BufferHandler for State {
     fn buffer_destroyed(&mut self, _buffer: &WlBuffer) {}

@@ -56,12 +56,12 @@ const REMOVED: [&str; 12] = [
     "KDE_APPLICATIONS_AS_SCOPE",
 ];
 
-/// Variables that make toolkits use Wayland instead of falling back to X11.
+/// Variables that make toolkits prefer Wayland to X11.
 const TOOLKITS: [(&str, &str); 6] = [
     ("XDG_SESSION_TYPE", "wayland"),
-    ("GDK_BACKEND", "wayland"),
-    ("QT_QPA_PLATFORM", "wayland"),
-    ("SDL_VIDEODRIVER", "wayland"),
+    ("GDK_BACKEND", "wayland,x11"),
+    ("QT_QPA_PLATFORM", "wayland;xcb"),
+    ("SDL_VIDEODRIVER", "wayland,x11"),
     ("MOZ_ENABLE_WAYLAND", "1"),
     ("ELECTRON_OZONE_PLATFORM_HINT", "wayland"),
 ];
@@ -140,6 +140,7 @@ pub struct Session {
     namespaces: Option<Namespaces>,
     /// Shows other servers that the private directories are in use.
     locks: Vec<File>,
+    x11_display: Option<u32>,
 }
 
 impl Session {
@@ -171,6 +172,7 @@ impl Session {
             accessibility: false,
             bus: None,
             namespaces: None,
+            x11_display: None,
             locks: Vec::new(),
         };
         session.locks.push(lock_dir(&session.runtime_dir)?);
@@ -251,7 +253,8 @@ impl Session {
 
     /// Starts the D-Bus daemon. The services it starts run in this session too, so
     /// it needs the compositor to be running.
-    pub fn start_bus(&mut self) -> Result<()> {
+    pub fn start_bus(&mut self, x11_display: Option<u32>) -> Result<()> {
+        self.x11_display = x11_display;
         let args = ["--session", "--nofork", "--nopidfile"].map(String::from);
         let address = format!("--address=unix:path={}", self.bus_socket().display());
         let args = [&args[..], &[address]].concat();
@@ -360,7 +363,8 @@ impl Session {
             Command::new(program)
         };
         command.args(args).current_dir(&cwd);
-        // `env` can replace the settings directories, but not what isolates the session.
+        // `env` can replace the settings directories and the choice of Wayland or X11, but
+        // not what isolates the session.
         if let Some(dir) = &self.settings_dir {
             command.envs(SETTINGS.map(|(variable, name)| (variable, dir.join(name))));
             command.env("XDG_DATA_DIRS", data_dirs());
@@ -370,7 +374,7 @@ impl Session {
         } else {
             command.envs(NO_ACCESSIBILITY);
         }
-        command.envs(env).envs(TOOLKITS);
+        command.envs(TOOLKITS).envs(env);
         if self.options.sandbox {
             command.env("TMPDIR", "/tmp");
         }
@@ -391,6 +395,9 @@ impl Session {
             .env("ALSA_CONFIG_PATH", self.alsa_config());
         for name in REMOVED {
             command.env_remove(name);
+        }
+        if let Some(display) = self.x11_display {
+            command.env("DISPLAY", format!(":{display}"));
         }
         detach(&mut command);
         Ok(command)
@@ -428,6 +435,10 @@ impl Session {
         let own = std::iter::once(&self.runtime_dir).chain(&self.settings_dir);
         for path in own.chain(&self.options.allow_write) {
             add(&bind("--bind", path).each_ref().map(|word| word.as_os_str()));
+        }
+        if let Some(display) = self.x11_display {
+            let socket = format!("/tmp/.X11-unix/X{display}");
+            add(&bind("--ro-bind", Path::new(&socket)).each_ref().map(|word| word.as_os_str()));
         }
         add(&[OsStr::new("--unshare-ipc")]);
         if !self.options.allow_network {
@@ -659,9 +670,12 @@ mod tests {
     impl Desktop {
         fn start(options: Options) -> Self {
             let mut session = Session::create(options).unwrap();
-            let compositor =
-                Compositor::start_at(Config::default(), &session.wayland_socket()).unwrap();
-            session.start_bus().unwrap();
+            let compositor = Compositor::start_at(
+                Config { x11: true, ..Default::default() },
+                &session.wayland_socket(),
+            )
+            .unwrap();
+            session.start_bus(compositor.x11_display()).unwrap();
             Self { apps: Apps::default(), session, compositor }
         }
 
@@ -705,9 +719,10 @@ mod tests {
             Some(desktop.apps.output(pid).unwrap()).filter(|output| output.contains("ALSA_CONFIG"))
         });
         assert!(!output.contains("the-users-own"), "{output}");
-        assert!(!output.contains("\nDISPLAY="), "{output}");
         let dir = desktop.session.runtime_dir.display();
+        let display = desktop.compositor.x11_display().expect("Xwayland is not installed");
         for line in [
+            format!("\nDISPLAY=:{display}\n"),
             format!("XDG_RUNTIME_DIR={dir}\n"),
             format!("DBUS_SESSION_BUS_ADDRESS=unix:path={dir}/bus\n"),
             format!("PULSE_SERVER=unix:{dir}/no-audio\n"),

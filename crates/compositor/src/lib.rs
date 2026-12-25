@@ -7,6 +7,7 @@
 
 mod keys;
 mod state;
+mod x11;
 
 use std::{
     env,
@@ -40,16 +41,18 @@ pub const MAX_SIZE: u32 = 8192;
 const FRAME: Duration = Duration::from_millis(16);
 const REPLY_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Size of the virtual screen in pixels.
+/// The virtual screen. Its size is in pixels.
 #[derive(Clone, Copy, Debug)]
 pub struct Config {
     pub width: u32,
     pub height: u32,
+    /// Whether to start XWayland for X11 apps. Needs the `Xwayland` program.
+    pub x11: bool,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Self { width: 1280, height: 800 }
+        Self { width: 1280, height: 800, x11: false }
     }
 }
 
@@ -130,6 +133,7 @@ pub struct Compositor {
     thread: Option<JoinHandle<()>>,
     socket_name: String,
     config: Config,
+    x11_display: Option<u32>,
 }
 
 impl Compositor {
@@ -162,7 +166,7 @@ impl Compositor {
             thread::Builder::new().name("compositor".into()).spawn(move || {
                 match setup(path, &config, receiver) {
                     Ok((mut event_loop, mut state)) => {
-                        let _ = ready.send(Ok(()));
+                        let _ = ready.send(Ok(state.x11.as_ref().map(|x11| x11.display)));
                         let result = event_loop.run(None, &mut state, |state| {
                             if let Err(error) = state.display.flush_clients() {
                                 tracing::warn!("could not flush clients: {error}");
@@ -171,20 +175,28 @@ impl Compositor {
                         if let Err(error) = result {
                             tracing::error!("compositor stopped: {error}");
                         }
+                        state.stop_x11();
                     }
                     Err(error) => {
                         let _ = ready.send(Err(error));
                     }
                 }
             })?;
-        started.recv().context("the compositor thread stopped during startup")??;
-        Ok(Self { commands, thread: Some(thread), socket_name, config })
+        let x11_display =
+            started.recv().context("the compositor thread stopped during startup")??;
+        Ok(Self { commands, thread: Some(thread), socket_name, config, x11_display })
     }
 
     /// File name of the socket: the value of `WAYLAND_DISPLAY` for apps whose
     /// `XDG_RUNTIME_DIR` is the directory of the socket.
     pub fn socket_name(&self) -> &str {
         &self.socket_name
+    }
+
+    /// Number of the X11 display: the value of `DISPLAY` without its colon. `None` if
+    /// X11 is off or did not start.
+    pub fn x11_display(&self) -> Option<u32> {
+        self.x11_display
     }
 
     pub fn config(&self) -> Config {
@@ -245,8 +257,8 @@ impl Compositor {
         })?
     }
 
-    /// Drags with the left button. Takes about a third of a second, because apps
-    /// need time between the steps to start a drag.
+    /// Drags with the left button. Takes about two thirds of a second, because apps need
+    /// time to start a drag, and to accept it before the button is released.
     pub fn drag(&self, from: (f64, f64), to: (f64, f64)) -> Result<()> {
         const STEPS: u32 = 10;
         // Check the end point first, so that a bad one cannot leave the button down.
@@ -257,6 +269,13 @@ impl Compositor {
             thread::sleep(FRAME * 2);
             let t = step as f64 / STEPS as f64;
             self.move_pointer(from.0 + (to.0 - from.0) * t, from.1 + (to.1 - from.1) * t)?;
+        }
+        // Apps look for the place to drop on when the pointer moves. One that is still
+        // busy with the start of the drag needs more than the steps above.
+        let nudge = if to.0 >= 1.0 { -1.0 } else { 1.0 };
+        for step in 1..=STEPS {
+            thread::sleep(FRAME * 2);
+            self.move_pointer(to.0 + if step % 2 == 1 { nudge } else { 0.0 }, to.1)?;
         }
         thread::sleep(FRAME * 2);
         self.call(|state| state.pointer_button(Button::Left.code(), false))
@@ -284,12 +303,19 @@ impl Compositor {
     }
 }
 
-impl Drop for Compositor {
-    fn drop(&mut self) {
+impl Compositor {
+    /// Stops the compositor and disconnects its apps, like dropping it.
+    pub fn stop(&mut self) {
         let _ = self.commands.send(Box::new(|state| state.signal.stop()));
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
+    }
+}
+
+impl Drop for Compositor {
+    fn drop(&mut self) {
+        self.stop();
     }
 }
 
@@ -300,8 +326,8 @@ fn setup(
 ) -> Result<(EventLoop<'static, State>, State)> {
     let event_loop = EventLoop::<State>::try_new()?;
     let display = Display::<State>::new()?;
-    let state = State::new(display.handle(), event_loop.get_signal(), config)?;
     let handle = event_loop.handle();
+    let mut state = State::new(display.handle(), event_loop.get_signal(), handle.clone(), config)?;
 
     let socket = ListeningSocket::bind_absolute(socket_path.clone()).with_context(|| {
         format!("could not create the Wayland socket {}", socket_path.display())
@@ -339,6 +365,12 @@ fn setup(
             TimeoutAction::ToDuration(FRAME)
         })
         .map_err(|error| anyhow!("{error}"))?;
+
+    if config.x11
+        && let Err(error) = state.start_x11()
+    {
+        tracing::warn!("X11 apps will not work: could not start Xwayland: {error:#}");
+    }
 
     Ok((event_loop, state))
 }

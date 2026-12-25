@@ -102,7 +102,9 @@ Then check the result with `list_widgets`: each control needs a role and a name.
 
 ## Limits
 
-- X11-only apps do not start, because there is no X server.
+- X11-only apps need the `Xwayland` program. Apps that support both use Wayland.
+  To test the X11 version, set `GDK_BACKEND=x11`, `QT_QPA_PLATFORM=xcb` or
+  `SDL_VIDEODRIVER=x11` in `env`.
 - Sound is discarded, and desktop notifications fail.
 - There is no GPU access. OpenGL apps draw on the CPU and are slower.
 - Reading text needs the `tesseract` program. Text in other languages than

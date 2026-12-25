@@ -26,6 +26,7 @@ These sections list the work on agent-desktop. A checked box marks finished work
 | Accessibility | Finds and operates widgets by role and name. |
 | Custom-drawn apps | Finds text and controls in the screen image when an app has no widget tree. |
 | Waiting | Replaces repeated screenshots with calls that wait for a condition. |
+| X11 apps | Runs apps that do not support Wayland. |
 | Later | Lists work that has no planned order. |
 
 ## Basic compositor
@@ -124,6 +125,18 @@ On 24 other images with more digits and capital letters, the correction raised t
 
 Checked by hand with KWrite and VS Code. The tests use a GTK 4 app that opens late.
 
+## X11 apps
+
+- [x] X server for each virtual screen, with its own display number (XWayland)
+- [x] Windows, menus, focus, maximize and fullscreen
+- [x] Keyboard, pointer, screenshots and widgets
+- [x] Clipboard between X11 and Wayland apps
+- [x] X11 apps in the sandbox
+- [x] New X server after a crash
+- [x] Choice of X11 for apps that support both, with `env` in `launch_app`
+
+The tests use a Tk app and a Qt 6 app.
+
 ## Later
 
 - [ ] A B testing to reduce cost and token usage
@@ -136,6 +149,5 @@ Checked by hand with KWrite and VS Code. The tests use a GTK 4 app that opens la
 - [ ] Touch input
 - [ ] Output scale and screen resize while running
 - [ ] GPU buffers (`linux-dmabuf`) for OpenGL and Vulkan apps
-- [ ] XWayland for X11 apps
 - [ ] Several virtual screens in one server
 - [ ] Video recording

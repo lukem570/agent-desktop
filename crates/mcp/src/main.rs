@@ -41,7 +41,7 @@ Serves the Model Context Protocol on stdin and stdout.
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let mut config = Config::default();
+    let mut config = Config { x11: true, ..Default::default() };
     let mut options = Options::default();
     let mut ocr_language = "eng".to_owned();
     let mut args = env::args().skip(1);
@@ -78,7 +78,7 @@ async fn main() -> Result<()> {
     // The session is dropped, and so cleaned up, if a later step fails.
     let mut session = Session::create(options)?;
     let compositor = Compositor::start_at(config, &session.wayland_socket())?;
-    session.start_bus()?;
+    session.start_bus(compositor.x11_display())?;
     let desktop =
         Desktop { apps: Default::default(), session, compositor, marks: Vec::new(), ocr_language };
     let desktop = Arc::new(Mutex::new(desktop));
@@ -110,5 +110,6 @@ fn parse_size(size: &str) -> Result<Config> {
     Ok(Config {
         width: width.parse().context("invalid width")?,
         height: height.parse().context("invalid height")?,
+        x11: true,
     })
 }

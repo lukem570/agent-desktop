@@ -11,7 +11,7 @@ agent-desktop gives an agent such as Claude its own invisible Wayland desktop. I
 ## Why
 
 - **Out of your way.** Windows, mouse and keyboard are all virtual. Your cursor never moves and nothing takes your focus.
-- **Works with real apps.** GTK, Qt, Firefox, Electron and egui apps run unmodified.
+- **Works with real apps.** GTK, Qt, Firefox, Electron and egui apps run unmodified, and so do X11 apps.
 - **Clicks by name, not by guesswork.** "Click the Save button" works through the accessibility tree, even after the layout changes.
 - **Handles custom-drawn apps too.** For games and canvas apps, it reads text and finds buttons in the image itself.
 - **Knows when to look.** The agent can wait for a window, a widget or some text to appear or go away, instead of taking screenshot after screenshot.
@@ -24,13 +24,13 @@ You need Linux and Rust 1.88 or newer, plus a few system packages.
 **Arch**
 
 ```sh
-sudo pacman -S --needed at-spi2-core bubblewrap dbus fuse3 libxkbcommon pixman tesseract tesseract-data-eng
+sudo pacman -S --needed at-spi2-core bubblewrap dbus fuse3 libxkbcommon pixman tesseract tesseract-data-eng xorg-xwayland
 ```
 
 **Debian / Ubuntu**
 
 ```sh
-sudo apt install at-spi2-core bubblewrap dbus fuse3 libpixman-1-dev libxkbcommon-dev tesseract-ocr xkb-data
+sudo apt install at-spi2-core bubblewrap dbus fuse3 libpixman-1-dev libxkbcommon-dev tesseract-ocr xkb-data xwayland
 ```
 
 **Install it for Claude Code**
@@ -73,6 +73,13 @@ There are three ways to find things in an app:
 Every click and typing tool can also wait for the app to react and return a fresh screenshot in the same call. If an app crashes during a wait, the agent gets its output right away.
 
 <details>
+<summary><b>Want to test the X11 version of an app?</b></summary>
+
+Apps that support both use Wayland. To switch one to X11, ask the agent to launch it with `GDK_BACKEND=x11` (GTK), `QT_QPA_PLATFORM=xcb` (Qt) or `SDL_VIDEODRIVER=x11` (SDL).
+
+</details>
+
+<details>
 <summary><b>An Electron or Chromium app shows no widgets?</b></summary>
 
 Launch it with `--force-renderer-accessibility`.
@@ -81,7 +88,7 @@ Launch it with `--force-renderer-accessibility`.
 
 ## How isolated is it?
 
-Every server gets its own screen, D-Bus session and runtime directory. Sound and notifications never reach your desktop. You choose the rest:
+Every server gets its own screen, X server, D-Bus session and runtime directory. Sound and notifications never reach your desktop. You choose the rest:
 
 | | Default | `--temp-settings` | `--sandbox` |
 |---|---|---|---|
@@ -110,7 +117,6 @@ Set `RUST_LOG=debug` for more logs, which go to stderr.
 
 ## What doesn't work yet
 
-- X11-only apps, as there is no XWayland
 - GPU rendering; OpenGL apps are drawn on the CPU
 - Typing characters outside the US keyboard layout, though `set_widget_text` accepts any text in most apps
 
@@ -131,7 +137,7 @@ The compositor is also usable on its own as a Rust library:
 ```rust
 use agent_desktop_compositor::{Button, Compositor, Config};
 
-let compositor = Compositor::start(Config { width: 1280, height: 800 })?;
+let compositor = Compositor::start(Config { width: 1280, height: 800, x11: false })?;
 // Start an app with WAYLAND_DISPLAY set to compositor.socket_name(), then:
 compositor.click(100.0, 200.0, Button::Left, 1)?;
 compositor.type_text("hello")?;
@@ -140,7 +146,7 @@ std::fs::write("screen.png", compositor.screenshot()?.to_png()?)?;
 
 ### Development
 
-The tests drive real apps, so they also need `dconf` and Python 3 with PyGObject, pycairo, GTK 4, and PyQt6 or PySide6 with Qt WebEngine and Qt Wayland.
+The tests drive real apps, so they also need `dconf` and Python 3 with PyGObject, pycairo, Tk, GTK 4, and PyQt6 or PySide6 with Qt WebEngine and Qt Wayland.
 
 ```sh
 cargo fmt --all --check
