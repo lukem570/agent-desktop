@@ -26,8 +26,8 @@ use crate::{
     apps::Apps,
     screen::{Mark, encode_png},
     session::Session,
-    wait::{self, Idle},
-    widgets::{Accessibility, Query, Tree},
+    wait::{self, Idle, WidgetState},
+    widgets::{Accessibility, Query, Tree, Widget},
 };
 
 const INSTRUCTIONS: &str = "Runs desktop apps on a private, invisible Wayland screen and controls \
@@ -38,6 +38,7 @@ in parallel. For apps without widgets, use click_text, or mark_screen and click_
 
 /// Longest time for one call. MCP clients can give up after 60 seconds.
 const MAX_TIMEOUT: f64 = 50.0;
+const SCROLL_TIMEOUT: Duration = Duration::from_secs(2);
 const SET_TEXT_TIMEOUT: Duration = Duration::from_millis(500);
 
 pub struct Desktop {
@@ -67,13 +68,69 @@ impl Desktop {
         Rect { x: 0, y: 0, width: config.width as i32, height: config.height as i32 }
     }
 
-    /// Reads the widgets of a window.
+    /// Reads the visible widgets of a window.
     pub fn widgets(&self, id: Option<u64>) -> anyhow::Result<(Accessibility, WindowInfo, Tree)> {
+        self.read_widgets(id, false)
+    }
+
+    fn read_widgets(
+        &self,
+        id: Option<u64>,
+        find_hidden: bool,
+    ) -> anyhow::Result<(Accessibility, WindowInfo, Tree)> {
         let window = self.window(id)?;
         let accessibility = self.session.accessibility()?;
-        let tree =
-            accessibility.tree(&window, self.screen_rect(), self.session.shares_process_ids())?;
+        let match_pid = self.session.shares_process_ids();
+        let tree = accessibility.tree(&window, self.screen_rect(), match_pid, find_hidden)?;
         Ok((accessibility, window, tree))
+    }
+
+    /// Finds a widget, and scrolls it into view if needed.
+    fn find_widget(
+        &self,
+        id: Option<u64>,
+        query: &Query,
+    ) -> anyhow::Result<(Accessibility, WindowInfo, Widget)> {
+        let (accessibility, window, tree) = self.widgets(id)?;
+        if !tree.matches(query).is_empty() {
+            let widget = tree.find(query)?.clone();
+            return Ok((accessibility, window, widget));
+        }
+        let (_, _, all) = self.read_widgets(Some(window.id), true)?;
+        // The error for visible widgets tells more if nothing matches at all.
+        let Ok(hidden) = all.find_hidden(query) else {
+            return Err(tree.find(query).unwrap_err());
+        };
+        let name = &hidden.widget;
+        accessibility.scroll_to(hidden);
+        // Scrolling can be animated, so wait until the widget keeps its place.
+        let deadline = Instant::now() + SCROLL_TIMEOUT;
+        let mut last = None;
+        while Instant::now() < deadline {
+            let (_, _, tree) = self.widgets(Some(window.id))?;
+            let found = tree.widgets.into_iter().find(|widget| widget.is_same(name));
+            let rect = found.as_ref().map(|widget| widget.rect);
+            if let Some(widget) = found
+                && last == rect
+            {
+                return Ok((accessibility, window, widget));
+            }
+            last = rect;
+            thread::sleep(Duration::from_millis(50));
+        }
+        bail!("{name} is out of view and could not be scrolled to; use the scroll tool")
+    }
+
+    /// Sets the number of a slider or similar widget.
+    pub fn set_widget_value(
+        &self,
+        id: Option<u64>,
+        query: &Query,
+        value: f64,
+    ) -> anyhow::Result<String> {
+        let (accessibility, _, widget) = self.find_widget(id, query)?;
+        let new = accessibility.set_widget_number(&widget, value)?;
+        Ok(format!("{} {:?} now has the value {new}", widget.role, widget.name))
     }
 
     pub fn list_widgets(&self, id: Option<u64>) -> anyhow::Result<String> {
@@ -95,8 +152,7 @@ impl Desktop {
         button: Button,
         count: u32,
     ) -> anyhow::Result<String> {
-        let (_, window, tree) = self.widgets(id)?;
-        let widget = tree.find(query)?;
+        let (_, window, widget) = self.find_widget(id, query)?;
         if !window.focused {
             self.compositor.focus_window(window.id)?;
         }
@@ -112,15 +168,14 @@ impl Desktop {
         query: &Query,
         text: &str,
     ) -> anyhow::Result<String> {
-        let (accessibility, window, tree) = self.widgets(id)?;
-        let widget = tree.find(query)?;
+        let (accessibility, window, widget) = self.find_widget(id, query)?;
         // Some apps accept the call but ignore it, so check the result.
         let is_set = || {
             // An empty rich text box can still contain a line break.
-            let current = accessibility.full_text(widget).unwrap_or_default();
+            let current = accessibility.full_text(&widget).unwrap_or_default();
             current == text || current.trim_end_matches('\n') == text
         };
-        if accessibility.set_text(widget, text) {
+        if accessibility.set_text(&widget, text) {
             let deadline = Instant::now() + SET_TEXT_TIMEOUT;
             while Instant::now() < deadline {
                 if is_set() {
@@ -335,7 +390,7 @@ struct ClickMark {
 
 #[derive(Deserialize, JsonSchema)]
 struct FindImage {
-    /// Path of a PNG file, in the size in which the app shows it.
+    /// Path of a PNG file. The size on the screen can be from half to three times its size.
     path: String,
     /// Window id from list_windows. Defaults to the window with keyboard focus.
     window: Option<u64>,
@@ -404,6 +459,9 @@ struct WaitForWindow {
     title: Option<String>,
     /// App id of the window, or a part of it. Without title and app_id, any window counts.
     app_id: Option<String>,
+    /// Wait until it is gone instead.
+    #[serde(default)]
+    gone: bool,
     /// Up to 50. Defaults to 10.
     #[serde(default = "ten")]
     timeout_seconds: f64,
@@ -417,6 +475,12 @@ struct WaitForWidget {
     role: Option<String>,
     /// Window id from list_windows. Defaults to the window with keyboard focus.
     window: Option<u64>,
+    /// Wait until it is also enabled, so that it can be used.
+    #[serde(default)]
+    enabled: bool,
+    /// Wait until it is gone instead.
+    #[serde(default)]
+    gone: bool,
     /// Up to 50. Defaults to 10.
     #[serde(default = "ten")]
     timeout_seconds: f64,
@@ -428,6 +492,9 @@ struct WaitForText {
     text: String,
     /// Window id from list_windows. Defaults to the window with keyboard focus.
     window: Option<u64>,
+    /// Wait until it is gone instead.
+    #[serde(default)]
+    gone: bool,
     /// Up to 50. Defaults to 10.
     #[serde(default = "ten")]
     timeout_seconds: f64,
@@ -481,6 +548,23 @@ async fn cancellable(
         result = wait => result.map_err(message_of),
         () = context.ct.cancelled() => Err("cancelled".into()),
     }
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct SetWidgetValue {
+    /// The new number, between the min and max that list_widgets shows.
+    value: f64,
+    /// Name of the widget, or a part of it. Case does not matter.
+    name: Option<String>,
+    /// Role from list_widgets, such as slider or spin button.
+    role: Option<String>,
+    /// Which one to use if several widgets match, from 1.
+    index: Option<u32>,
+    /// Window id from list_windows. Defaults to the window with keyboard focus.
+    window: Option<u64>,
+    /// Wait until the screen stops changing, for up to 5 seconds, and return a screenshot.
+    #[serde(default)]
+    screenshot: bool,
 }
 
 type ToolResult = Result<String, String>;
@@ -630,7 +714,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Wait until a window is visible. Returns it like list_windows. Use it after launch_app. Fails early with the output if an app exits."
+        description = "Wait until a window is visible, or gone. Returns it like list_windows. Use it after launch_app. Fails early with the output if an app exits."
     )]
     async fn wait_for_window(
         &self,
@@ -638,13 +722,18 @@ impl Server {
         context: RequestContext<RoleServer>,
     ) -> ToolResult {
         let timeout = seconds("timeout_seconds", p.timeout_seconds)?;
-        let wait =
-            wait::for_window(&self.desktop, p.title.as_deref(), p.app_id.as_deref(), timeout);
+        let wait = wait::for_window(
+            &self.desktop,
+            p.title.as_deref(),
+            p.app_id.as_deref(),
+            p.gone,
+            timeout,
+        );
         cancellable(context, wait).await
     }
 
     #[tool(
-        description = "Wait until a window has a visible widget with a name or role. Returns the matching widgets. Fails early with the output if an app exits."
+        description = "Wait until a window has a visible widget with a name or role, or until it is enabled or gone. Returns the matching widgets. Fails early with the output if an app exits."
     )]
     async fn wait_for_widget(
         &self,
@@ -656,11 +745,18 @@ impl Server {
             return Err("give a name or a role".into());
         }
         let query = Query { name: p.name, role: p.role, ..Default::default() };
-        cancellable(context, wait::for_widget(&self.desktop, p.window, &query, timeout)).await
+        let state = match (p.gone, p.enabled) {
+            (true, true) => return Err("gone and enabled exclude each other".into()),
+            (true, false) => WidgetState::Gone,
+            (false, true) => WidgetState::Enabled,
+            (false, false) => WidgetState::Visible,
+        };
+        cancellable(context, wait::for_widget(&self.desktop, p.window, &query, state, timeout))
+            .await
     }
 
     #[tool(
-        description = "Wait until text is in the image of a window. Works for apps that draw their own text. Raises the window. Returns the text with its position. Fails early with the output if an app exits."
+        description = "Wait until text is in the image of a window, or gone from it. Works for apps that draw their own text. Raises the window. Returns the text with its position. Fails early with the output if an app exits."
     )]
     async fn wait_for_text(
         &self,
@@ -668,7 +764,8 @@ impl Server {
         context: RequestContext<RoleServer>,
     ) -> ToolResult {
         let timeout = seconds("timeout_seconds", p.timeout_seconds)?;
-        cancellable(context, wait::for_text(&self.desktop, p.window, &p.text, timeout)).await
+        cancellable(context, wait::for_text(&self.desktop, p.window, &p.text, p.gone, timeout))
+            .await
     }
 
     #[tool(description = "Wait until an app exits. Returns its exit status and output.")]
@@ -733,7 +830,9 @@ impl Server {
         self.desktop().list_widgets(p.window).map_err(message_of)
     }
 
-    #[tool(description = "Find a widget by name and role, and click it with the mouse.")]
+    #[tool(
+        description = "Find a widget by name and role, scroll it into view, and click it with the mouse."
+    )]
     async fn click_widget(&self, Parameters(p): Parameters<ClickWidget>) -> InputResult {
         check_count(p.count)?;
         if p.name.is_none() && p.role.is_none() {
@@ -752,6 +851,16 @@ impl Server {
     async fn set_widget_text(&self, Parameters(p): Parameters<SetWidgetText>) -> InputResult {
         let query = Query { name: p.name, role: p.role, index: p.index, editable: true };
         self.input(p.screenshot, |desktop| desktop.set_widget_text(p.window, &query, &p.text)).await
+    }
+
+    #[tool(description = "Set the number of a slider, spin button or similar widget.")]
+    async fn set_widget_value(&self, Parameters(p): Parameters<SetWidgetValue>) -> InputResult {
+        if p.name.is_none() && p.role.is_none() {
+            return Err("give a name or a role".into());
+        }
+        let query = Query { name: p.name, role: p.role, index: p.index, editable: false };
+        self.input(p.screenshot, |desktop| desktop.set_widget_value(p.window, &query, p.value))
+            .await
     }
 
     #[tool(description = "Move the mouse without clicking, for example to show a tooltip.")]
@@ -864,7 +973,11 @@ mod tests {
         };
         let env = env.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
         let Desktop { apps, session, .. } = &mut desktop;
-        let pid = apps.launch(session, "python3", &[app.into()], None, &env).unwrap();
+        let (program, args) = match app.ends_with(".py") {
+            true => ("python3", vec![app.to_owned()]),
+            false => (app, vec![]),
+        };
+        let pid = apps.launch(session, program, &args, None, &env).unwrap();
         (desktop, pid)
     }
 
@@ -1037,15 +1150,20 @@ mod tests {
         let (server, pid) = launch_slow(&[]);
         let desktop = &server.desktop;
         assert!(server.desktop().compositor.windows().unwrap().is_empty());
-        let window = wait::for_window(desktop, Some("slow"), Some("agent_desktop"), LONG).await;
+        let window =
+            wait::for_window(desktop, Some("slow"), Some("agent_desktop"), false, LONG).await;
         assert!(window.unwrap().contains("title=\"Slow\""));
-        let error = wait::for_window(desktop, Some("Other"), None, SHORT).await.unwrap_err();
+        let error = wait::for_window(desktop, Some("Other"), None, false, SHORT).await.unwrap_err();
         let error = error.to_string();
         assert!(error.contains("timed out") && error.contains("title=\"Slow\""), "{error}");
 
-        let widget = wait::for_widget(desktop, None, &name("finished"), LONG).await.unwrap();
+        let widget = wait::for_widget(desktop, None, &name("finished"), WidgetState::Visible, LONG)
+            .await
+            .unwrap();
         assert!(widget.contains("label \"Finished 250 files\""), "{widget}");
-        let error = wait::for_widget(desktop, None, &name("Other"), SHORT).await.unwrap_err();
+        let error = wait::for_widget(desktop, None, &name("Other"), WidgetState::Visible, SHORT)
+            .await
+            .unwrap_err();
         assert!(error.to_string().contains("no visible widget"), "{error}");
         let error = wait::for_exit(desktop, pid, SHORT).await.unwrap_err();
         assert!(error.to_string().contains("still running"), "{error}");
@@ -1054,7 +1172,7 @@ mod tests {
         let exit = wait::for_exit(desktop, pid, LONG).await.unwrap();
         assert!(exit.contains("exit status: 3") && exit.contains("bye"), "{exit}");
         // The exit is known now, so it does not end other waits early.
-        let error = wait::for_window(desktop, None, None, SHORT).await.unwrap_err();
+        let error = wait::for_window(desktop, None, None, false, SHORT).await.unwrap_err();
         assert!(error.to_string().contains("timed out"), "{error}");
         assert!(wait::for_exit(desktop, 1, SHORT).await.is_err());
     }
@@ -1062,10 +1180,10 @@ mod tests {
     #[tokio::test]
     async fn waits_for_drawn_text() {
         let (server, _) = launch_slow(&[("GTK_A11Y", "none")]);
-        let text = wait::for_text(&server.desktop, None, "Finished", LONG).await.unwrap();
+        let text = wait::for_text(&server.desktop, None, "Finished", false, LONG).await.unwrap();
         assert!(text.contains("source=ocr"), "{text}");
         // Another number is not a reading error.
-        let wait = wait::for_text(&server.desktop, None, "Finished 260 files", SHORT);
+        let wait = wait::for_text(&server.desktop, None, "Finished 260 files", false, SHORT);
         let error = wait.await.unwrap_err();
         assert!(error.to_string().contains("not found"), "{error}");
     }
@@ -1074,7 +1192,7 @@ mod tests {
     async fn waits_until_the_screen_is_idle() {
         let (server, _) = launch_slow(&[]);
         let desktop = &server.desktop;
-        wait::for_window(desktop, None, None, LONG).await.unwrap();
+        wait::for_window(desktop, None, None, false, LONG).await.unwrap();
         let idle = wait::for_idle(desktop, None, None, SHORT, LONG).await.unwrap();
         assert!(matches!(idle, Idle::Quiet));
         let list = server.desktop().list_widgets(None).unwrap();
@@ -1086,7 +1204,9 @@ mod tests {
         let options = Options { temp_settings: true, ..Default::default() };
         let (desktop, _) = start(WIDGETS, options, &[]);
         let server = Server::new(Arc::new(Mutex::new(desktop)));
-        wait::for_widget(&server.desktop, None, &name("Save"), LONG).await.unwrap();
+        wait::for_widget(&server.desktop, None, &name("Save"), WidgetState::Visible, LONG)
+            .await
+            .unwrap();
         let text_box = Query { editable: true, ..Default::default() };
         server.desktop().click_widget(None, &text_box, Button::Left, 1).unwrap();
         // Longer than the cursor takes to blink.
@@ -1099,7 +1219,9 @@ mod tests {
     async fn endless_changes_are_reported_with_their_place() {
         let (server, _) = launch_slow(&[("FOREVER", "1")]);
         let desktop = &server.desktop;
-        wait::for_widget(desktop, None, &name("Loading |"), LONG).await.unwrap();
+        wait::for_widget(desktop, None, &name("Loading |"), WidgetState::Visible, LONG)
+            .await
+            .unwrap();
         let timeout = Duration::from_secs(1);
         let idle = wait::for_idle(desktop, None, None, SHORT, timeout).await.unwrap();
         let Idle::Changing(rect) = idle else { panic!("the screen counts as idle") };
@@ -1115,7 +1237,7 @@ mod tests {
     async fn waits_end_early_when_an_app_exits() {
         let (server, _) = launch_slow(&[("CRASH", "1")]);
         let start = Instant::now();
-        let error = wait::for_window(&server.desktop, None, None, LONG).await.unwrap_err();
+        let error = wait::for_window(&server.desktop, None, None, false, LONG).await.unwrap_err();
         let error = error.to_string();
         assert!(error.contains("exit status: 1") && error.contains("no window today"), "{error}");
         assert!(start.elapsed() < LONG / 2);
@@ -1127,16 +1249,18 @@ mod tests {
             apps.launch(session, "sh", &["-c".into(), script], None, &HashMap::new()).unwrap()
         };
         launch(script);
-        let error = wait::for_window(&server.desktop, None, None, SHORT).await.unwrap_err();
+        let error = wait::for_window(&server.desktop, None, None, false, SHORT).await.unwrap_err();
         assert!(error.to_string().contains("timed out"), "{error}");
-        let error = wait::for_window(&server.desktop, None, None, LONG).await.unwrap_err();
+        let error = wait::for_window(&server.desktop, None, None, false, LONG).await.unwrap_err();
         assert!(error.to_string().contains("done"), "{error}");
     }
 
     #[tokio::test]
     async fn input_can_return_a_screenshot() {
         let (server, _) = launch_slow(&[]);
-        wait::for_widget(&server.desktop, None, &name("Finished"), LONG).await.unwrap();
+        wait::for_widget(&server.desktop, None, &name("Finished"), WidgetState::Visible, LONG)
+            .await
+            .unwrap();
         let images = |result: &CallToolResult| {
             result.content.iter().filter(|content| content.as_image().is_some()).count()
         };
@@ -1162,5 +1286,117 @@ mod tests {
         let text = text_of(&result);
         assert!(text.contains("clicked button") && images(&result) == 1, "{text}");
         assert!(text.contains("exit status: 3") || text.contains("changed"), "{text}");
+    }
+
+    /// Runs an app that prints "volume 65" and "clicked Row 30".
+    fn check_controls(app: &str) {
+        let path = format!("{}/tests/controls_{app}.py", env!("CARGO_MANIFEST_DIR"));
+        let options = Options { temp_settings: true, ..Default::default() };
+        let (mut desktop, pid) = start(&path, options, &[]);
+        let list = wait_for("the widgets", || {
+            let list = desktop.list_widgets(None).ok()?;
+            (list.contains("Row 1\"") && list.contains("Volume")).then_some(list)
+        });
+        let slider = "slider \"Volume\" value=20 min=0 max=100";
+        assert!(list.contains(slider), "{list}");
+        assert!(!list.contains("button \"Row 30\""), "{list}");
+        // All listed widgets are inside the window.
+        let window = desktop.window(None).unwrap();
+        let bottom = window.y + window.height;
+        for widget in desktop.widgets(None).unwrap().2.widgets {
+            assert!(widget.rect.bottom() <= bottom, "{widget} is below {bottom}");
+        }
+
+        desktop.set_widget_value(None, &name("Volume"), 65.0).unwrap();
+        wait_for_output(&mut desktop, pid, "volume 65");
+        assert!(desktop.set_widget_value(None, &name("Volume"), 101.0).is_err());
+        assert!(desktop.set_widget_value(None, &name("Row 1"), 1.0).is_err());
+
+        for row in ["Row 30", "Row 39", "Row 0", "Row 17"] {
+            desktop.click_widget(None, &name(row), Button::Left, 1).unwrap();
+            wait_for_output(&mut desktop, pid, &format!("clicked {row}\n"));
+        }
+        assert!(desktop.click_widget(None, &name("Row 40"), Button::Left, 1).is_err());
+    }
+
+    #[test]
+    fn gtk_controls_can_be_scrolled_to_and_set() {
+        check_controls("gtk");
+    }
+
+    #[test]
+    fn qt_controls_can_be_scrolled_to_and_set() {
+        check_controls("qt");
+    }
+
+    #[test]
+    fn chromium_controls_can_be_scrolled_to_and_set() {
+        check_controls("chromium");
+    }
+
+    #[tokio::test]
+    async fn waits_until_things_are_gone_or_enabled() {
+        let (server, pid) = launch_slow(&[]);
+        let desktop = &server.desktop;
+        wait::for_window(desktop, None, None, false, LONG).await.unwrap();
+        let loading = name("Loading");
+        let error =
+            wait::for_widget(desktop, None, &loading, WidgetState::Gone, Duration::ZERO).await;
+        assert!(error.unwrap_err().to_string().contains("still there"));
+        let open = name("Open");
+        wait::for_widget(desktop, None, &open, WidgetState::Visible, LONG).await.unwrap();
+        let error = wait::for_widget(desktop, None, &open, WidgetState::Enabled, Duration::ZERO);
+        assert!(error.await.unwrap_err().to_string().contains("disabled"));
+        let found = wait::for_widget(desktop, None, &open, WidgetState::Enabled, LONG).await;
+        assert!(!found.unwrap().contains("disabled"));
+        wait::for_widget(desktop, None, &loading, WidgetState::Gone, LONG).await.unwrap();
+        wait::for_text(desktop, None, "Loading", true, LONG).await.unwrap();
+        let error = wait::for_text(desktop, None, "Finished", true, SHORT).await.unwrap_err();
+        assert!(error.to_string().contains("still there"), "{error}");
+
+        // A window that closes because its app ends is gone, not an error.
+        server.desktop().click_widget(None, &name("Quit"), Button::Left, 1).unwrap();
+        wait::for_window(desktop, Some("Slow"), None, true, LONG).await.unwrap();
+        wait::for_exit(desktop, pid, LONG).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_blinking_block_cursor_is_idle() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/blinking.py");
+        let (desktop, _) = start(path, Options { temp_settings: true, ..Default::default() }, &[]);
+        let server = Server::new(Arc::new(Mutex::new(desktop)));
+        // Longer than it takes to blink several times.
+        let quiet = Duration::from_millis(1500);
+        let idle = wait::for_idle(&server.desktop, None, None, quiet, LONG / 2).await.unwrap();
+        assert!(matches!(idle, Idle::Quiet));
+    }
+
+    /// Builds the app in `crates/accesskit-app` and returns its path.
+    fn accesskit_app() -> String {
+        let output = std::process::Command::new(env!("CARGO"))
+            .args(["build", "--package", "accesskit-app", "--message-format", "json"])
+            .current_dir(env!("CARGO_MANIFEST_DIR"))
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        let messages = String::from_utf8(output.stdout).unwrap();
+        let path = messages.lines().find_map(|line| {
+            let path = line.split_once("\"executable\":\"")?.1;
+            path.split_once('"').map(|(path, _)| path.to_owned())
+        });
+        path.expect("cargo did not report the program")
+    }
+
+    #[test]
+    fn accesskit_apps_have_widgets() {
+        let options = Options { temp_settings: true, ..Default::default() };
+        let (mut desktop, pid) = start(&accesskit_app(), options, &[]);
+        let list = wait_for("the widgets", || desktop.list_widgets(None).ok());
+        assert!(list.contains("button \"Launch\" x="), "{list}");
+        assert!(list.contains("slider \"Volume\" value=20 min=0 max=100"), "{list}");
+        desktop.click_widget(None, &name("Launch"), Button::Left, 1).unwrap();
+        wait_for_output(&mut desktop, pid, "clicked Launch");
+        desktop.set_widget_value(None, &name("Volume"), 65.0).unwrap();
+        wait_for_output(&mut desktop, pid, "volume 65");
     }
 }

@@ -242,7 +242,7 @@ impl Desktop {
         let found = vision::find_image(&vision::crop(&screen, area), &vision::open_png(path)?)?;
         ensure!(
             !found.is_empty(),
-            "the image was not found; it must have the same size and colors as on the screen"
+            "the image was not found; it must have the same colors as on the screen"
         );
         let name = path.file_name().unwrap_or_default().to_string_lossy();
         let found = found.iter().map(|rect| rect.offset(area.x, area.y));

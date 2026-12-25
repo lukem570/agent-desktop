@@ -6,6 +6,7 @@
 //! - [`draw_marks`] draws numbered marks on a screenshot.
 
 mod controls;
+mod correct;
 mod marks;
 mod matching;
 mod ocr;
@@ -94,6 +95,14 @@ pub fn changed_area(a: &RgbImage, b: &RgbImage) -> Option<Rect> {
     pixels
         .map(|((x, y, _), _)| Rect { x: x as i32, y: y as i32, width: 1, height: 1 })
         .reduce(Rect::union)
+}
+
+/// How many pixels differ. Images of different sizes differ completely.
+pub fn changed_pixels(a: &RgbImage, b: &RgbImage) -> usize {
+    if a.dimensions() != b.dimensions() {
+        return usize::MAX;
+    }
+    a.pixels().zip(b.pixels()).filter(|(a, b)| a != b).count()
 }
 
 /// Enlarges an image without smoothing, so that single pixels stay visible.

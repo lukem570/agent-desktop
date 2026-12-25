@@ -19,12 +19,14 @@ Do not run the app on the user's own display instead.
    app crashes instead, the error contains its output.
 4. Call `list_widgets` to see the controls, and `screenshot` to see the look.
    Coordinates for all tools are pixels in the screenshot.
-5. Do one action. Prefer `click_widget` and `set_widget_text` to coordinates.
+5. Do one action. Prefer `click_widget`, `set_widget_text` and `set_widget_value`
+   to coordinates.
    If the app has no widgets, use `click_text` or `mark_screen`. Otherwise use
    `click`, `type_text`, `press_key`, `scroll` or `drag`.
    Set `screenshot: true` to wait for the reaction and see it in the same call.
 6. Check the result before the next action. If the app needs longer, call
-   `wait_for_widget` or `wait_for_text` for what must appear.
+   `wait_for_widget` or `wait_for_text` for what must appear. Set `gone: true` for
+   what must disappear, or `enabled: true` for a widget that is still disabled.
 7. Read `app_output` for warnings and errors that the window does not show.
 8. Call `stop_app`. After a rebuild, stop the old process and launch again.
 
@@ -52,8 +54,9 @@ Do not run the app on the user's own display instead.
 - **Use widgets first.** `click_widget` with `name: "Save"` and `role: "button"`
   finds the widget again on each call, so it works after the layout changes. If
   several widgets match, the error lists them; add a `role` or an `index`.
-- **Only visible widgets are listed.** Open the menu or scroll first. Open
-  menus with `screenshot: true`, so that their animation has ended.
+- **Only visible widgets are listed.** The widget tools scroll to a widget that is
+  out of view, so use its name. If it is not found, use `scroll`. Open menus
+  with `screenshot: true`, so that their animation has ended.
 - **No widget tree** means that the app is still starting or draws its own
   controls. See "Apps that draw their own controls".
 - **A widget list does not show looks.** Use a screenshot to check layout, colors
@@ -77,7 +80,8 @@ These tools work from the screen image instead:
   text. Then call `click_mark` with a number. Call `mark_screen` again after the
   screen changes. Not every mark is a control, and some controls have no mark.
 - `read_text` returns all text with positions. Use it to check labels and values.
-- `find_image` finds an icon from its PNG file, in the size the app shows it.
+- `find_image` finds an icon from its PNG file, from half to three times its size.
+  The colors must be the same.
 - `screenshot` with a `region` and `scale: 3` shows small details.
 
 `read_text` can get single letters wrong, for example `0` and `O`, or `x` and

@@ -13,7 +13,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - run: sudo apt-get update && sudo apt-get install -y at-spi2-core bubblewrap dbus fonts-dejavu-core fuse3 gir1.2-gtk-4.0 libpixman-1-dev libxkbcommon-dev python3-cairo python3-gi python3-gi-cairo tesseract-ocr xkb-data
+      - run: sudo apt-get update && sudo apt-get install -y at-spi2-core bubblewrap dbus dconf-cli fonts-dejavu-core fuse3 gir1.2-gtk-4.0 libpixman-1-dev libxkbcommon-dev python3-cairo python3-gi python3-gi-cairo python3-pyqt6 python3-pyqt6.qtwebengine qt6-wayland tesseract-ocr xkb-data
       # Lets bwrap create user namespaces.
       - run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - run: rustup toolchain install stable --profile minimal --component clippy,rustfmt && rustup default stable

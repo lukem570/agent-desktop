@@ -4,12 +4,13 @@
 use std::{
     fmt,
     path::Path,
+    thread,
     time::{Duration, Instant},
 };
 
 use agent_desktop_compositor::{PopupInfo, WindowInfo};
 use agent_desktop_vision::Rect;
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde::{Serialize, de::DeserializeOwned};
 use zbus::{
     blocking::{Connection, connection::Builder},
@@ -19,21 +20,34 @@ use zbus::{
 const ACCESSIBLE: &str = "org.a11y.atspi.Accessible";
 const COMPONENT: &str = "org.a11y.atspi.Component";
 const TEXT: &str = "org.a11y.atspi.Text";
+const VALUE: &str = "org.a11y.atspi.Value";
+const PROPERTIES: &str = "org.freedesktop.DBus.Properties";
+/// Roles of widgets that show a number.
+const NUMBER_ROLES: [&str; 5] = ["slider", "spin button", "progress bar", "level bar", "dial"];
 
 /// How long an app may take to answer one call, and all calls for one tree.
 const CALL_TIMEOUT: Duration = Duration::from_secs(1);
 const TREE_TIMEOUT: Duration = Duration::from_secs(8);
+const SET_NUMBER_TIMEOUT: Duration = Duration::from_millis(500);
+/// Time for an app to move its content after the scroll bar moved.
+const SCROLL_DELAY: Duration = Duration::from_millis(60);
+const MAX_SCROLL_STEPS: u32 = 10;
 const MAX_OBJECTS: usize = 5000;
 const MAX_DEPTH: usize = 100;
+/// How far, in pixels, a widget can reach out of its parent without being cut off.
+const MAX_OVERHANG: i32 = 4;
 /// Largest error, in pixels, that is corrected in the position of a menu.
 const MAX_POPUP_ERROR: i32 = 50;
 /// Largest usual height of a title bar.
 const TITLE_BAR: i32 = 60;
+const MAX_HIDDEN_NAMES: usize = 20;
 const MAX_VALUE: usize = 200;
 
 /// Coordinate types of `GetExtents`.
 const SCREEN: u32 = 0;
 const WINDOW: u32 = 1;
+/// Argument of `ScrollTo` for any position in which the widget is visible.
+const ANYWHERE: u32 = 6;
 
 /// Bits of `GetState`, from `atspi-constants.h`.
 mod state {
@@ -47,10 +61,11 @@ mod state {
     pub const SELECTED: u32 = 23;
     pub const SENSITIVE: u32 = 24;
     pub const SHOWING: u32 = 25;
+    pub const VISIBLE: u32 = 30;
 }
 
 /// An object on the accessibility bus.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 struct Object {
     app: String,
     path: OwnedObjectPath,
@@ -64,14 +79,42 @@ pub struct Widget {
     pub name: String,
     /// The text in a text box.
     value: Option<String>,
+    number: Option<Number>,
     states: u64,
-    /// The part of the widget that is on the screen.
+    /// The visible part of the widget. For hidden widgets, where it would be if nothing
+    /// covered it.
     pub rect: Rect,
+}
+
+/// The number that a slider or similar widget shows.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Number {
+    pub current: f64,
+    pub min: f64,
+    pub max: f64,
+}
+
+/// A widget that is scrolled out of view.
+#[derive(Clone, Debug)]
+pub struct Hidden {
+    pub widget: Widget,
+    area: Option<ScrollArea>,
+}
+
+/// A widget that shows a part of its larger content.
+#[derive(Clone, Debug)]
+struct ScrollArea {
+    object: Object,
+    parent: Object,
 }
 
 impl Widget {
     fn has(&self, state: u32) -> bool {
         self.states >> state & 1 == 1
+    }
+
+    pub fn is_same(&self, other: &Widget) -> bool {
+        self.object == other.object
     }
 
     /// Whether a user can operate this widget, as opposed to only see it.
@@ -86,6 +129,10 @@ impl Widget {
     pub fn editable(&self) -> bool {
         self.has(state::EDITABLE)
     }
+
+    pub fn is_enabled(&self) -> bool {
+        self.has(state::ENABLED) || self.has(state::SENSITIVE)
+    }
 }
 
 impl fmt::Display for Widget {
@@ -93,6 +140,9 @@ impl fmt::Display for Widget {
         write!(f, "{} {:?}", self.role, self.name)?;
         if let Some(value) = &self.value {
             write!(f, " text={value:?}")?;
+        }
+        if let Some(Number { current, min, max }) = self.number {
+            write!(f, " value={current} min={min} max={max}")?;
         }
         let Rect { x, y, width, height } = self.rect;
         write!(f, " x={x} y={y} width={width} height={height}")?;
@@ -107,7 +157,7 @@ impl fmt::Display for Widget {
                 write!(f, " {name}")?;
             }
         }
-        if !self.has(state::ENABLED) && !self.has(state::SENSITIVE) {
+        if !self.is_enabled() {
             write!(f, " disabled")?;
         }
         Ok(())
@@ -117,6 +167,8 @@ impl fmt::Display for Widget {
 /// The visible widgets of one window, parents before children.
 pub struct Tree {
     pub widgets: Vec<Widget>,
+    /// Widgets that are scrolled out of view.
+    pub hidden: Vec<Hidden>,
     /// False if the tree was too large or the app too slow to read it all.
     pub complete: bool,
 }
@@ -136,6 +188,17 @@ impl Tree {
     pub fn describe(&self) -> String {
         let mut lines: Vec<_> =
             self.widgets.iter().map(|w| format!("{}{w}", "  ".repeat(w.depth))).collect();
+        if !self.hidden.is_empty() {
+            let names = self.hidden.iter().map(|hidden| &hidden.widget.name);
+            let mut names: Vec<_> = names.filter(|name| !name.is_empty()).collect();
+            names.dedup();
+            let more = if names.len() > MAX_HIDDEN_NAMES { ", …" } else { "" };
+            names.truncate(MAX_HIDDEN_NAMES);
+            lines.push(format!(
+                "({} more out of view; click_widget scrolls to them: {names:?}{more})",
+                self.hidden.len()
+            ));
+        }
         if !self.complete {
             lines.push("(incomplete: the tree is too large or the app answers slowly)".into());
         }
@@ -145,41 +208,54 @@ impl Tree {
     /// All widgets that match, without regard to `index`. Prefers a name that is equal
     /// to `name` over names that contain it, without regard to case.
     pub fn matches(&self, query: &Query) -> Vec<&Widget> {
-        let role = query.role.as_deref().map(|role| common_role(role, false));
-        let candidates: Vec<_> = self
-            .widgets
-            .iter()
-            .filter(|w| role.as_ref().is_none_or(|role| w.role.eq_ignore_ascii_case(role)))
-            .filter(|w| !query.editable || w.editable())
-            .collect();
-        match query.name.as_deref().map(str::to_lowercase) {
-            None => candidates,
-            Some(name) => {
-                let named = |test: &dyn Fn(&str) -> bool| -> Vec<_> {
-                    candidates.iter().copied().filter(|w| test(&w.name.to_lowercase())).collect()
-                };
-                let exact = named(&|n| n == name);
-                if exact.is_empty() { named(&|n| n.contains(&name)) } else { exact }
-            }
-        }
+        matches(self.widgets.iter(), query)
+    }
+
+    /// Finds one widget that is out of view.
+    pub fn find_hidden(&self, query: &Query) -> Result<&Hidden> {
+        let found = matches(self.hidden.iter().map(|hidden| &hidden.widget), query);
+        let widget = pick(&found, query)?;
+        let hidden = self.hidden.iter().find(|hidden| std::ptr::eq(&hidden.widget, widget));
+        Ok(hidden.unwrap())
     }
 
     /// Finds one widget. `index` picks from several matches, from 1.
     pub fn find(&self, query: &Query) -> Result<&Widget> {
-        let matches = self.matches(query);
-        match (matches.as_slice(), query.index) {
-            ([], _) => bail!("no visible widget matches; list_widgets shows what there is"),
-            ([widget], None) => Ok(widget),
-            (_, Some(index)) => (index as usize)
-                .checked_sub(1)
-                .and_then(|index| matches.get(index).copied())
-                .with_context(|| format!("index must be from 1 to {}", matches.len())),
-            (_, None) => {
-                let shown = matches.iter().take(10).enumerate();
-                let list: Vec<_> = shown.map(|(i, w)| format!("{}: {w}", i + 1)).collect();
-                let count = matches.len();
-                bail!("{count} widgets match; add a role or an index:\n{}", list.join("\n"))
-            }
+        pick(&self.matches(query), query)
+    }
+}
+
+fn matches<'a>(widgets: impl Iterator<Item = &'a Widget>, query: &Query) -> Vec<&'a Widget> {
+    let role = query.role.as_deref().map(|role| common_role(role, false));
+    let candidates: Vec<_> = widgets
+        .filter(|w| role.as_ref().is_none_or(|role| w.role.eq_ignore_ascii_case(role)))
+        .filter(|w| !query.editable || w.editable())
+        .collect();
+    match query.name.as_deref().map(str::to_lowercase) {
+        None => candidates,
+        Some(name) => {
+            let named = |test: &dyn Fn(&str) -> bool| -> Vec<_> {
+                candidates.iter().copied().filter(|w| test(&w.name.to_lowercase())).collect()
+            };
+            let exact = named(&|n| n == name);
+            if exact.is_empty() { named(&|n| n.contains(&name)) } else { exact }
+        }
+    }
+}
+
+fn pick<'a>(matches: &[&'a Widget], query: &Query) -> Result<&'a Widget> {
+    match (matches, query.index) {
+        ([], _) => bail!("no visible widget matches; list_widgets shows what there is"),
+        ([widget], None) => Ok(widget),
+        (_, Some(index)) => (index as usize)
+            .checked_sub(1)
+            .and_then(|index| matches.get(index).copied())
+            .with_context(|| format!("index must be from 1 to {}", matches.len())),
+        (_, None) => {
+            let shown = matches.iter().take(10).enumerate();
+            let list: Vec<_> = shown.map(|(i, w)| format!("{}: {w}", i + 1)).collect();
+            let count = matches.len();
+            bail!("{count} widgets match; add a role or an index:\n{}", list.join("\n"))
         }
     }
 }
@@ -231,6 +307,7 @@ fn common_role(role: &str, editable: bool) -> String {
         "entry" => "text box",
         "text" if editable => "text box",
         "page tab" => "tab",
+        "spin box" => "spin button",
         "radio menu item" | "check menu item" => "menu item",
         _ => role,
     }
@@ -300,9 +377,151 @@ impl Accessibility {
     }
 
     fn name(&self, object: &Object) -> Result<String> {
-        let properties = "org.freedesktop.DBus.Properties";
-        let name: OwnedValue = self.call(object, properties, "Get", &(ACCESSIBLE, "Name"))?;
-        Ok(name.try_into()?)
+        Ok(self.property(object, ACCESSIBLE, "Name")?.try_into()?)
+    }
+
+    fn property(&self, object: &Object, interface: &str, name: &str) -> Result<OwnedValue> {
+        self.call(object, PROPERTIES, "Get", &(interface, name))
+    }
+
+    fn number(&self, object: &Object) -> Result<Number> {
+        let get = |name| -> Result<f64> { Ok(self.property(object, VALUE, name)?.try_into()?) };
+        Ok(Number {
+            current: get("CurrentValue")?,
+            min: get("MinimumValue")?,
+            max: get("MaximumValue")?,
+        })
+    }
+
+    fn set_number(&self, object: &Object, value: f64) -> Result<()> {
+        let value = zbus::zvariant::Value::from(value);
+        self.call(object, PROPERTIES, "Set", &(VALUE, "CurrentValue", value))
+    }
+
+    /// Changes the number of a slider or similar widget. Returns the new number, which
+    /// can differ if the widget has fixed steps.
+    pub fn set_widget_number(&self, widget: &Widget, value: f64) -> Result<f64> {
+        let old = widget.number.context("this widget has no number that can be set")?;
+        ensure!(
+            (old.min..=old.max).contains(&value),
+            "the value must be from {} to {}",
+            old.min,
+            old.max
+        );
+        self.set_number(&widget.object, value).context("the app does not allow this")?;
+        let deadline = Instant::now() + SET_NUMBER_TIMEOUT;
+        loop {
+            let new = self.number(&widget.object)?.current;
+            if new != old.current || new == value {
+                return Ok(new);
+            }
+            ensure!(Instant::now() < deadline, "the widget did not take the value");
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Asks the app to scroll a widget into view. This can take a moment, or fail.
+    pub fn scroll_to(&self, hidden: &Hidden) {
+        let object = &hidden.widget.object;
+        if self.call(object, COMPONENT, "ScrollTo", &(ANYWHERE,)).unwrap_or(false) {
+            return;
+        }
+        if let Some(area) = &hidden.area {
+            self.move_bars(object, area);
+            let distance = |vertical| self.distance(object, area, vertical).unwrap_or(0);
+            if distance(true) == 0 && distance(false) == 0 {
+                return;
+            }
+        }
+        // Browsers scroll to a control that gets the keyboard focus.
+        let _ = self.call::<bool, _>(object, COMPONENT, "GrabFocus", &());
+    }
+
+    fn move_bars(&self, object: &Object, area: &ScrollArea) {
+        // Apps without `ScrollTo` let us set the number of the scroll bar.
+        let children = self.children(&area.parent).unwrap_or_default();
+        let nested = children.iter().flat_map(|child| {
+            if *child == area.object {
+                Vec::new()
+            } else {
+                self.children(child).unwrap_or_default()
+            }
+        });
+        let bars: Vec<_> = children
+            .iter()
+            .cloned()
+            .chain(nested)
+            .filter(|child| self.role(child).is_ok_and(|role| role == "scroll bar"))
+            .collect();
+        for bar in bars {
+            let is_vertical = self.extents(&bar, WINDOW).is_ok_and(|r| r.height > r.width);
+            let _ = self.move_bar(&bar, is_vertical, object, area);
+        }
+    }
+
+    /// How far an object is outside of a scroll area, in pixels. Positive means below or
+    /// to the right.
+    fn distance(&self, object: &Object, area: &ScrollArea, vertical: bool) -> Result<i32> {
+        let (object, area) = (self.extents(object, WINDOW)?, self.extents(&area.object, WINDOW)?);
+        let (start, end, area_start, area_end) = if vertical {
+            (object.y, object.bottom(), area.y, area.bottom())
+        } else {
+            (object.x, object.right(), area.x, area.right())
+        };
+        // An object that is larger than the area only needs to cover its middle.
+        let is_large = end - start > area_end - area_start;
+        let middle = (area_start + area_end) / 2;
+        Ok(if is_large && start <= middle && end >= middle {
+            0
+        } else if start < area_start {
+            start - area_start
+        } else if end > area_end {
+            end - area_end
+        } else {
+            0
+        })
+    }
+
+    fn move_bar(
+        &self,
+        bar: &Object,
+        vertical: bool,
+        object: &Object,
+        area: &ScrollArea,
+    ) -> Result<()> {
+        // Most scroll bars count in pixels. For others, the first step shows the unit.
+        let mut pixels_per_unit = 1.0;
+        for _ in 0..MAX_SCROLL_STEPS {
+            let distance = self.distance(object, area, vertical)?;
+            if distance == 0 {
+                break;
+            }
+            let number = self.number(bar)?;
+            let step = distance as f64 / pixels_per_unit;
+            let step = if step.abs() < 1.0 { step.signum() } else { step };
+            let target = (number.current + step).clamp(number.min, number.max);
+            if target == number.current {
+                break;
+            }
+            self.set_number(bar, target)?;
+            thread::sleep(SCROLL_DELAY);
+            let moved = distance - self.distance(object, area, vertical)?;
+            if moved != 0 {
+                pixels_per_unit = (moved as f64 / (target - number.current)).abs().max(0.01);
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether the app reports widgets as visible that are scrolled out of view.
+    fn ignores_scrolling(&self, app: &str) -> bool {
+        let Ok(path) = OwnedObjectPath::try_from("/org/a11y/atspi/accessible/root") else {
+            return false;
+        };
+        let root = Object { app: app.to_owned(), path };
+        let name = self.property(&root, "org.a11y.atspi.Application", "ToolkitName");
+        let name: String = name.ok().and_then(|name| name.try_into().ok()).unwrap_or_default();
+        ["gtk", "qt"].contains(&name.to_lowercase().as_str())
     }
 
     fn states(&self, object: &Object) -> Result<u64> {
@@ -338,27 +557,48 @@ impl Accessibility {
     }
 
     /// Reads the visible widgets of `window`. `match_pid` tells whether process ids
-    /// on the bus can be compared to those of windows.
-    pub fn tree(&self, window: &WindowInfo, screen: Rect, match_pid: bool) -> Result<Tree> {
+    /// on the bus can be compared to those of windows. `find_hidden` also looks for
+    /// widgets out of view that the app marks as such, which takes longer.
+    pub fn tree(
+        &self,
+        window: &WindowInfo,
+        screen: Rect,
+        match_pid: bool,
+        find_hidden: bool,
+    ) -> Result<Tree> {
         let (frame, popups) = self.find_frame(window, match_pid)?;
         let mut reader = Reader {
             accessibility: self,
-            screen,
+            ignores_scrolling: self.ignores_scrolling(&frame.app),
+            find_hidden,
             popups: &window.popups,
             deadline: Instant::now() + TREE_TIMEOUT,
             objects: 0,
-            tree: Tree { widgets: Vec::new(), complete: true },
+            tree: Tree { widgets: Vec::new(), hidden: Vec::new(), complete: true },
         };
-        reader.read_children(&frame, (window.x, window.y), 0, None);
+        // Menus can reach out of the window.
+        let own = Rect { x: window.x, y: window.y, width: window.width, height: window.height };
+        let clip = window.popups.iter().map(popup_rect).fold(own, Rect::union);
+        let place = Place {
+            origin: (window.x, window.y),
+            clip: clip.intersection(screen).unwrap_or(screen),
+            area: None,
+            shown: true,
+        };
+        reader.read_children(&frame, None, &place, 0, None);
 
         // Chromium reports each open menu as a window of its own. Its position
         // relative to the main window follows from the "screen" coordinates, which
         // are wrong by the same amount for both.
-        if let Ok(main) = self.extents(&frame, SCREEN) {
+        let menus = window.popups.iter().map(popup_rect).reduce(Rect::union);
+        if let Some(menus) = menus.and_then(|menus| menus.intersection(screen))
+            && let Ok(main) = self.extents(&frame, SCREEN)
+        {
             for popup in popups {
                 if let Ok(rect) = self.extents(&popup, SCREEN) {
                     let origin = (window.x + rect.x - main.x, window.y + rect.y - main.y);
-                    reader.read_children(&popup, origin, 0, None);
+                    let place = Place { origin, clip: menus, area: None, shown: true };
+                    reader.read_children(&popup, None, &place, 0, None);
                 }
             }
         }
@@ -434,9 +674,27 @@ fn no_widgets(window: &WindowInfo) -> anyhow::Error {
     )
 }
 
+fn popup_rect(popup: &PopupInfo) -> Rect {
+    Rect { x: popup.x, y: popup.y, width: popup.width, height: popup.height }
+}
+
+/// Where the objects below an object are.
+#[derive(Clone)]
+struct Place {
+    /// The screen position of the window or menu.
+    origin: (i32, i32),
+    /// The part of the screen in which these objects can be visible.
+    clip: Rect,
+    /// The nearest ancestor that scrolls.
+    area: Option<ScrollArea>,
+    /// False below an object that the app marks as out of view.
+    shown: bool,
+}
+
 struct Reader<'a> {
     accessibility: &'a Accessibility,
-    screen: Rect,
+    ignores_scrolling: bool,
+    find_hidden: bool,
     popups: &'a [PopupInfo],
     deadline: Instant,
     objects: usize,
@@ -444,12 +702,13 @@ struct Reader<'a> {
 }
 
 impl Reader<'_> {
-    /// Reads the objects below `parent`. `origin` is the screen position of the
-    /// window. `kept` is the index of the nearest ancestor in the result.
+    /// Reads the objects below `parent`. `kept` is the index of the nearest ancestor in
+    /// the result.
     fn read_children(
         &mut self,
         parent: &Object,
-        origin: (i32, i32),
+        grandparent: Option<&Object>,
+        place: &Place,
         level: usize,
         kept: Option<usize>,
     ) {
@@ -458,45 +717,112 @@ impl Reader<'_> {
             return;
         }
         // An object can disappear while the tree is read, so errors only skip it.
-        for object in self.accessibility.children(parent).unwrap_or_default() {
+        let children = self.accessibility.children(parent).unwrap_or_default();
+        let mut place = place.clone();
+        if self.ignores_scrolling
+            && let Some(grandparent) = grandparent
+            && let Some(rect) = self.scrolls(parent, &children, &place)
+        {
+            let (object, parent) = (parent.clone(), grandparent.clone());
+            place.clip = rect;
+            place.area = Some(ScrollArea { object, parent });
+        }
+        for object in children {
             self.objects += 1;
             if self.objects > MAX_OBJECTS || Instant::now() > self.deadline {
                 self.tree.complete = false;
                 return;
             }
             let Ok(states) = self.accessibility.states(&object) else { continue };
-            if states >> state::SHOWING & 1 == 0 {
+            let is_shown = states >> state::SHOWING & 1 == 1;
+            let has = |state: u32| states >> state & 1 == 1;
+            let is_out_of_view = !is_shown && (has(state::VISIBLE) || has(state::FOCUSABLE));
+            if !is_shown && !(self.find_hidden && is_out_of_view) {
                 continue;
             }
-            let origin = self.popup_origin(&object, origin);
+            let mut place = self.popup_place(&object, &place);
+            place.shown &= is_shown;
             let mut nearest = kept;
-            if let Ok(Some(widget)) = self.read(&object, states, origin, kept) {
-                nearest = Some(self.tree.widgets.len());
-                self.tree.widgets.push(widget);
+            if let Ok(Some(widget)) = self.read(&object, states, &place, kept) {
+                match widget.rect.intersection(place.clip).filter(|_| place.shown) {
+                    Some(rect) => {
+                        nearest = Some(self.tree.widgets.len());
+                        self.tree.widgets.push(Widget { rect, ..widget });
+                    }
+                    None => self.hide(widget, &place),
+                }
             }
-            self.read_children(&object, origin, level + 1, nearest);
+            self.read_children(&object, Some(parent), &place, level + 1, nearest);
         }
+    }
+
+    /// Keeps a widget that is out of view. Without a scroll area, nothing can bring it
+    /// into view, unless the app itself knows that it is hidden.
+    fn hide(&mut self, widget: Widget, place: &Place) {
+        // The text of a button is an object of its own, with the same name.
+        let is_part = self.tree.hidden.last().is_some_and(|last| {
+            last.widget.name == widget.name && ["label", "static"].contains(&widget.role.as_str())
+        });
+        if !is_part && (place.area.is_some() || !place.shown) {
+            self.tree.hidden.push(Hidden { widget, area: place.area.clone() });
+        }
+    }
+
+    /// The visible part of `parent` if its children reach out of it.
+    fn scrolls(&self, parent: &Object, children: &[Object], place: &Place) -> Option<Rect> {
+        if children.is_empty() {
+            return None;
+        }
+        let extents = |object: &Object| {
+            let rect = self.accessibility.extents(object, WINDOW).ok()?;
+            Some(rect.offset(place.origin.0, place.origin.1)).filter(|rect| rect.area() > 0)
+        };
+        let rect = extents(parent)?;
+        let reaches_out = |child: Rect| {
+            let is_popup =
+                self.popups.iter().any(|popup| popup_rect(popup).contains_center_of(child));
+            !is_popup
+                && (child.x < rect.x - MAX_OVERHANG
+                    || child.y < rect.y - MAX_OVERHANG
+                    || child.right() > rect.right() + MAX_OVERHANG
+                    || child.bottom() > rect.bottom() + MAX_OVERHANG)
+        };
+        let is_shown = |object: &&Object| {
+            self.accessibility.states(object).is_ok_and(|states| states >> state::SHOWING & 1 == 1)
+        };
+        let mut shown = children.iter().filter(is_shown);
+        shown.any(|child| extents(child).is_some_and(reaches_out)).then_some(())?;
+        rect.intersection(place.clip)
     }
 
     /// GTK reports menus a few pixels away from where they are. An object with the
     /// size of an open popup, close to it, is that popup: this returns the origin that
     /// moves the object, and all objects in it, to the right place.
-    fn popup_origin(&self, object: &Object, origin: (i32, i32)) -> (i32, i32) {
+    fn popup_place(&self, object: &Object, place: &Place) -> Place {
         if self.popups.is_empty() {
-            return origin;
+            return place.clone();
         }
         let Ok(rect) = self.accessibility.extents(object, WINDOW) else {
-            return origin;
+            return place.clone();
         };
+        let origin = place.origin;
         let offset =
             |popup: &PopupInfo| (popup.x - (origin.0 + rect.x), popup.y - (origin.1 + rect.y));
         self.popups
             .iter()
             .filter(|popup| (popup.width, popup.height) == (rect.width, rect.height))
-            .map(offset)
-            .filter(|(x, y)| x.abs() <= MAX_POPUP_ERROR && y.abs() <= MAX_POPUP_ERROR)
-            .min_by_key(|(x, y)| x.abs() + y.abs())
-            .map_or(origin, |(x, y)| (origin.0 + x, origin.1 + y))
+            .map(|popup| (offset(popup), popup))
+            .filter(|((x, y), _)| x.abs() <= MAX_POPUP_ERROR && y.abs() <= MAX_POPUP_ERROR)
+            .min_by_key(|((x, y), _)| x.abs() + y.abs())
+            .map_or_else(
+                || place.clone(),
+                |((x, y), popup)| Place {
+                    origin: (origin.0 + x, origin.1 + y),
+                    clip: popup_rect(popup),
+                    area: None,
+                    shown: place.shown,
+                },
+            )
     }
 
     /// Returns `None` for objects that say nothing to a user, such as layout boxes.
@@ -504,7 +830,7 @@ impl Reader<'_> {
         &self,
         object: &Object,
         states: u64,
-        origin: (i32, i32),
+        place: &Place,
         kept: Option<usize>,
     ) -> Result<Option<Widget>> {
         let name = self.accessibility.name(object)?;
@@ -513,21 +839,21 @@ impl Reader<'_> {
         let role = common_role(&role, has(state::EDITABLE));
         let container = ["generic", "filler", "panel", "layered pane", "splitter", "section"];
         let interactive = has(state::FOCUSABLE) && !container.contains(&role.as_str());
-        if name.trim().is_empty() && !interactive && !has(state::EDITABLE) {
+        let has_number = NUMBER_ROLES.contains(&role.as_str());
+        if name.trim().is_empty() && !interactive && !has(state::EDITABLE) && !has_number {
             return Ok(None);
         }
         let mut rect = self.accessibility.extents(object, WINDOW)?;
-        rect.x += origin.0;
-        rect.y += origin.1;
-        let Some(rect) = rect.intersection(self.screen) else {
+        rect = rect.offset(place.origin.0, place.origin.1);
+        if rect.area() == 0 {
             return Ok(None);
-        };
+        }
 
         let parent = kept.map(|index| &self.tree.widgets[index]);
         if let Some(parent) = parent
             && parent.name == name
             && (["label", "static", "text", "text leaf"].contains(&role.as_str())
-                || parent.rect == rect)
+                || Some(parent.rect) == rect.intersection(place.clip))
         {
             // The text of a button, or a part of a widget with the same name.
             return Ok(None);
@@ -541,7 +867,9 @@ impl Reader<'_> {
                 None => text,
             });
         let depth = parent.map_or(0, |parent| parent.depth + 1);
-        Ok(Some(Widget { object: object.clone(), depth, role, name, value, states, rect }))
+        let number = has_number.then(|| self.accessibility.number(object).ok()).flatten();
+        let object = object.clone();
+        Ok(Some(Widget { object, depth, role, name, value, number, states, rect }))
     }
 }
 
@@ -556,6 +884,7 @@ mod tests {
             role: role.into(),
             name: name.into(),
             value: None,
+            number: None,
             states: 1 << state::ENABLED,
             rect: Rect { x, y: 0, width: 10, height: 10 },
         }
@@ -574,7 +903,7 @@ mod tests {
             widget("menu item", "Open", 2),
             widget("button", "Open", 3),
         ];
-        let tree = Tree { widgets, complete: true };
+        let tree = Tree { widgets, hidden: Vec::new(), complete: true };
         let x = |name, role, index| tree.find(&query(name, role, index)).map(|w| w.rect.x);
         assert_eq!(x("save", "", None).unwrap(), 1);
         assert_eq!(x("save a", "", None).unwrap(), 0);

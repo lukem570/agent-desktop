@@ -1,6 +1,7 @@
 //! MCP server on stdin and stdout for a private, headless Wayland desktop.
 
 mod apps;
+mod namespaces;
 mod process;
 mod screen;
 mod server;

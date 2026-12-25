@@ -10,7 +10,7 @@ use std::{
 use anyhow::{Context, Result, anyhow, ensure};
 use image::{GrayImage, Luma, RgbImage, imageops};
 
-use crate::{Rect, controls::find_boxes};
+use crate::{Rect, controls::find_boxes, correct::correct};
 
 /// Tesseract expects letters of about 30 pixels. User interfaces have about 10.
 const SCALE: u32 = 3;
@@ -24,8 +24,10 @@ const BACKGROUND: usize = 25;
 pub struct Word {
     pub text: String,
     pub rect: Rect,
+    /// More exact than the height of `rect`.
+    pub(crate) height: f32,
     /// In percent.
-    confidence: f32,
+    pub(crate) confidence: f32,
 }
 
 /// Words next to each other, without a wide gap.
@@ -56,14 +58,20 @@ impl Line {
 /// This reads the image twice, prepared in two ways. One works better for small text
 /// and mixed colors, and the other for large text. The more certain result wins.
 pub fn read_text(image: &RgbImage, language: &str) -> Result<Vec<Line>> {
-    let (plain, flat) = thread::scope(|scope| {
-        let flat = scope.spawn(|| recognize(&flatten(image), language));
+    let ((flat_image, flat), plain) = thread::scope(|scope| {
+        let flat = scope.spawn(|| {
+            let image = flatten(image);
+            let lines = recognize(&image, language);
+            (image, lines)
+        });
         let plain = recognize(&dark_on_light(image), language);
-        (plain, flat.join().unwrap_or_else(|_| Err(anyhow!("text recognition crashed"))))
-    });
+        flat.join().map(|flat| (flat, plain)).map_err(|_| anyhow!("text recognition crashed"))
+    })?;
     let mut lines = plain?;
     lines.extend(flat?);
-    Ok(merge(lines))
+    let mut lines = merge(lines);
+    correct(&mut lines, &flat_image);
+    Ok(lines)
 }
 
 fn merge(mut lines: Vec<Line>) -> Vec<Line> {
@@ -254,7 +262,8 @@ fn parse(table: &str) -> Vec<Line> {
             width: (width / scale).max(1),
             height: (height / scale).max(1),
         };
-        let word = Word { text: text.trim().to_owned(), rect, confidence };
+        let height = height as f32 / scale as f32;
+        let word = Word { text: text.trim().to_owned(), rect, height, confidence };
         let this_line = vec![*page, *block, *paragraph, *line];
         match lines.last_mut() {
             // Tesseract joins words across a row. A wide gap separates two labels.
@@ -333,7 +342,7 @@ pub(crate) mod tests_support {
             let width = text.chars().count() as i32 * 10;
             let rect = Rect { x, y, width, height: 12 };
             x += width + 10;
-            Word { text: text.into(), rect, confidence: 90.0 }
+            Word { text: text.into(), rect, height: 12.0, confidence: 90.0 }
         });
         Line { words: words.collect() }
     }

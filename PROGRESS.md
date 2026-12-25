@@ -50,12 +50,11 @@ Checked by hand with a GTK 4 app and KWrite (Qt 6). Firefox and VS Code (Electro
 - [x] No access to the user's sound and notifications
 - [x] Optional `bwrap` sandbox for files and network (`--sandbox`)
 - [x] Test that a single-instance app opens on the virtual screen while another copy runs
+- [x] Copy of the theme settings that GNOME stores in dconf
+- [x] Portals for sandboxed apps, including file dialogs
+- [x] Deletion of directories left by a server that was killed
 
-Not done:
-
-- [ ] Copy theme settings that GNOME stores in dconf
-- [ ] Portals for sandboxed apps
-- [ ] Delete directories left by a server that was killed
+Checked by hand: a file dialog of the KDE portal opens in the sandbox.
 
 ## Accessibility
 
@@ -67,14 +66,14 @@ Not done:
 - [x] Tool that clicks a widget by role and name (`click_widget`)
 - [x] Tool that sets the text of a widget (`set_widget_text`)
 - [x] Error for apps without a widget tree, with the names of the tools for custom-drawn apps
+- [x] Scrolling a widget into view before it is used
+- [x] Number and range of sliders and similar widgets in `list_widgets`
+- [x] Tool that sets the number of a widget (`set_widget_value`)
+- [x] Tests with GTK 4, Qt 6 and Chromium (Qt WebEngine) apps
 
-Checked by hand with KWrite, Firefox and VS Code. The tests use a GTK 4 app.
+Checked by hand with KWrite, Firefox and VS Code.
 
-Not done:
-
-- [ ] Scroll a widget into view before clicking it
-- [ ] Read and set sliders and other widgets with a number
-- [ ] Automatic tests with Qt and Chromium apps
+VS Code menus do not report entries that are out of view. Use `scroll` to show these entries.
 
 ## Custom-drawn apps
 
@@ -93,6 +92,9 @@ These tools use the screen image, so they do not need AT-SPI.
 - [x] Widgets of apps that use AccessKit
 - [x] Instructions in the skill for adding AccessKit to an app
 - [x] Tests with an app that draws its own text and buttons into one buffer
+- [x] Test with an AccessKit app (`crates/accesskit-app`)
+- [x] Correction of `x` and `X`, `0` and `O`, and `0` and `8`, by height, shape and neighboring letters
+- [x] Finding images at half to three times their size
 
 Checked by hand with an egui app, KWrite and VS Code.
 
@@ -103,12 +105,9 @@ OCR comparison on 24 generated images with text of 10 to 16 pixels:
 | Tesseract, image not prepared | 62% |
 | `ocrs`, best size | 74% |
 | Tesseract, two prepared images | 93% |
+| Tesseract, two prepared images, corrected letters | 96% |
 
-Not done:
-
-- [ ] Correct letters that OCR confuses, such as `x` and `X`, or `0` and `8`
-- [ ] Find images that have a different size on the screen
-- [ ] Automatic test with an AccessKit app
+On 24 other images with more digits and capital letters, the correction raised the result from 82% to 88%.
 
 ## Waiting
 
@@ -119,14 +118,11 @@ Not done:
 - [x] `wait_for_text`
 - [x] Early return with the app output if the app exits during a wait
 - [x] Option of input tools that waits and returns a screenshot (`screenshot`)
+- [x] Waiting until a window, widget or text disappears (`gone`)
+- [x] Waiting until a widget is enabled (`enabled`)
+- [x] Blinking block cursors and focus marks do not count as a change in `wait_for_idle`
 
 Checked by hand with KWrite and VS Code. The tests use a GTK 4 app that opens late.
-
-Not done:
-
-- [ ] Wait until a window, widget or text disappears
-- [ ] Wait until a widget is enabled
-- [ ] Ignore block cursors, such as those in terminals, in `wait_for_idle`
 
 ## Later
 
@@ -141,6 +137,5 @@ Not done:
 - [ ] Output scale and screen resize while running
 - [ ] GPU buffers (`linux-dmabuf`) for OpenGL and Vulkan apps
 - [ ] XWayland for X11 apps
-- [ ] Portals for file dialogs
 - [ ] Several virtual screens in one server
 - [ ] Video recording

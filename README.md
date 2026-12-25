@@ -14,7 +14,7 @@ agent-desktop gives an agent such as Claude its own invisible Wayland desktop. I
 - **Works with real apps.** GTK, Qt, Firefox, Electron and egui apps run unmodified.
 - **Clicks by name, not by guesswork.** "Click the Save button" works through the accessibility tree, even after the layout changes.
 - **Handles custom-drawn apps too.** For games and canvas apps, it reads text and finds buttons in the image itself.
-- **Knows when to look.** The agent can wait for a window, a widget or some text instead of taking screenshot after screenshot.
+- **Knows when to look.** The agent can wait for a window, a widget or some text to appear or go away, instead of taking screenshot after screenshot.
 - **Optional sandbox.** Run apps with read-only files and no network.
 
 ## Quick start
@@ -60,7 +60,7 @@ Any other MCP client works as well: `agent-desktop-mcp` speaks MCP over stdin an
 |---|---|
 | **Run apps** | `launch_app` `list_apps` `app_output` `stop_app` |
 | **Look** | `screenshot` `list_windows` `list_widgets` `read_text` `find_image` `mark_screen` |
-| **Click and type** | `click_widget` `set_widget_text` `click_text` `click_mark` `click` `drag` `scroll` `move_mouse` `type_text` `press_key` |
+| **Click and type** | `click_widget` `set_widget_text` `set_widget_value` `click_text` `click_mark` `click` `drag` `scroll` `move_mouse` `type_text` `press_key` |
 | **Wait** | `wait_for_window` `wait_for_widget` `wait_for_text` `wait_for_idle` `wait_for_exit` |
 | **Manage windows** | `focus_window` `resize_window` `close_window` |
 
@@ -113,7 +113,6 @@ Set `RUST_LOG=debug` for more logs, which go to stderr.
 - X11-only apps, as there is no XWayland
 - GPU rendering; OpenGL apps are drawn on the CPU
 - Typing characters outside the US keyboard layout, though `set_widget_text` accepts any text in most apps
-- File dialogs through portals in the sandbox
 
 See [PROGRESS.md](PROGRESS.md) for what is done and what is planned.
 
@@ -124,6 +123,7 @@ See [PROGRESS.md](PROGRESS.md) for what is done and what is planned.
 | [`crates/compositor`](crates/compositor) | The headless Wayland compositor, built on [Smithay](https://github.com/Smithay/smithay) |
 | [`crates/vision`](crates/vision) | Finds text, controls and images in screenshots |
 | [`crates/mcp`](crates/mcp) | The MCP server that ties it all together |
+| [`crates/accesskit-app`](crates/accesskit-app) | A small app for the tests |
 | [`skills/agent-desktop`](skills/agent-desktop) | The skill that teaches agents to use it |
 
 The compositor is also usable on its own as a Rust library:
@@ -140,7 +140,7 @@ std::fs::write("screen.png", compositor.screenshot()?.to_png()?)?;
 
 ### Development
 
-The tests drive real GTK apps, so they also need Python 3 with PyGObject, pycairo and GTK 4.
+The tests drive real apps, so they also need `dconf` and Python 3 with PyGObject, pycairo, GTK 4, and PyQt6 or PySide6 with Qt WebEngine and Qt Wayland.
 
 ```sh
 cargo fmt --all --check

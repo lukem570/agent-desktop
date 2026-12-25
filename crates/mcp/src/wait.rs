@@ -12,7 +12,7 @@ use tokio::time::sleep;
 use crate::{
     screen::{describe, read_lines},
     server::{Desktop, describe_window},
-    widgets::Query,
+    widgets::{Query, Widget},
 };
 
 /// Time between two checks.
@@ -23,8 +23,11 @@ const REACTION: Duration = Duration::from_millis(500);
 const SETTLED: Duration = Duration::from_millis(250);
 const SETTLE_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Largest size of a text cursor. Its blinking does not count as a change.
+/// Largest size of a thin text cursor. Any change of this size counts as blinking.
 const CURSOR: (i32, i32) = (3, 48);
+/// Most pixels that can change if something else blinks, such as a block cursor or a
+/// focus mark. It must switch between two images to count as blinking.
+const MAX_BLINKING_PIXELS: usize = 32 * 64;
 
 pub fn lock(desktop: &Mutex<Desktop>) -> MutexGuard<'_, Desktop> {
     desktop.lock().unwrap_or_else(|error| error.into_inner())
@@ -69,11 +72,13 @@ fn fail_on_exit(desktop: &mut Desktop) -> Result<()> {
     }
 }
 
-/// Waits for a window whose title and app id contain the given texts.
+/// Waits for a window whose title and app id contain the given texts, or until there is
+/// none.
 pub async fn for_window(
     desktop: &Mutex<Desktop>,
     title: Option<&str>,
     app_id: Option<&str>,
+    gone: bool,
     timeout: Duration,
 ) -> Result<String> {
     let contains = |text: &str, part: Option<&str>| {
@@ -85,6 +90,13 @@ pub async fn for_window(
             windows.iter().filter(test).map(describe_window).collect::<Vec<_>>().join("\n")
         };
         let found = lines(&|w| contains(&w.title, title) && contains(&w.app_id, app_id));
+        if gone {
+            return Ok(if found.is_empty() {
+                Check::Done("the window is gone".into())
+            } else {
+                Check::NotYet(format!("still there:\n{found}"))
+            });
+        }
         Ok(match (found.is_empty(), windows.is_empty()) {
             (false, _) => Check::Done(found),
             (true, true) => Check::NotYet("there are no windows".into()),
@@ -96,11 +108,20 @@ pub async fn for_window(
     .await
 }
 
-/// Waits for a visible widget.
+/// What to wait for in a widget.
+#[derive(Clone, Copy, PartialEq)]
+pub enum WidgetState {
+    Visible,
+    Enabled,
+    Gone,
+}
+
+/// Waits until a widget has a state.
 pub async fn for_widget(
     desktop: &Mutex<Desktop>,
     window: Option<u64>,
     query: &Query,
+    state: WidgetState,
     timeout: Duration,
 ) -> Result<String> {
     until(desktop, timeout, |desktop| {
@@ -109,11 +130,22 @@ pub async fn for_widget(
             Ok(widgets) => widgets,
             Err(error) => return Ok(Check::NotYet(format!("{error:#}"))),
         };
-        let found: Vec<_> = tree.matches(query).iter().map(ToString::to_string).collect();
-        Ok(if found.is_empty() {
-            Check::NotYet("no visible widget matches; list_widgets shows what there is".into())
-        } else {
-            Check::Done(found.join("\n"))
+        let matches = tree.matches(query);
+        let list = |test: &dyn Fn(&&&Widget) -> bool| {
+            matches.iter().filter(test).map(ToString::to_string).collect::<Vec<_>>().join("\n")
+        };
+        let all = list(&|_| true);
+        Ok(match state {
+            WidgetState::Gone if all.is_empty() => Check::Done("the widget is gone".into()),
+            WidgetState::Gone => Check::NotYet(format!("still there:\n{all}")),
+            _ if all.is_empty() => {
+                Check::NotYet("no visible widget matches; list_widgets shows what there is".into())
+            }
+            WidgetState::Visible => Check::Done(all),
+            WidgetState::Enabled => match list(&|widget| widget.is_enabled()) {
+                enabled if enabled.is_empty() => Check::NotYet(format!("disabled:\n{all}")),
+                enabled => Check::Done(enabled),
+            },
         })
     })
     .await
@@ -131,11 +163,12 @@ pub async fn for_exit(desktop: &Mutex<Desktop>, pid: u32, timeout: Duration) -> 
     .await
 }
 
-/// Waits for text in the image of a window. Raises the window once.
+/// Waits for text in the image of a window, or until it is gone. Raises the window once.
 pub async fn for_text(
     desktop: &Mutex<Desktop>,
     window: Option<u64>,
     text: &str,
+    gone: bool,
     timeout: Duration,
 ) -> Result<String> {
     let deadline = Instant::now() + timeout;
@@ -167,11 +200,17 @@ pub async fn for_text(
                     let list: Vec<_> =
                         found.iter().map(|m| describe("text", &m.text, m.rect, "ocr")).collect();
                     let list = list.join("\n");
-                    if found.iter().any(|found| found.exact) {
-                        return Ok(list);
+                    let is_there = found.iter().any(|found| found.exact);
+                    match (is_there, gone) {
+                        (true, false) => return Ok(list),
+                        // Similar text can be the same text with a reading error.
+                        (false, true) if found.is_empty() => return Ok("the text is gone".into()),
+                        _ => {}
                     }
                     reason = format!("the text {text:?} was not found");
-                    if !found.is_empty() {
+                    if gone {
+                        reason = format!("still there:\n{list}");
+                    } else if !found.is_empty() {
                         reason += &format!("; similar text:\n{list}");
                     }
                 }
@@ -211,6 +250,9 @@ pub async fn for_idle(
     // The image at the time `since`. Comparing with this one instead of the previous one
     // also finds slow changes, such as those of a progress bar.
     let mut reference: Option<(Rect, RgbImage)> = None;
+    // The image before that, if only few pixels differ. Something that blinks switches
+    // between the two.
+    let mut alternate: Option<RgbImage> = None;
     let mut since = Instant::now();
     let mut changing = None;
     loop {
@@ -228,9 +270,16 @@ pub async fn for_idle(
                 Some(_) => Some(area),
                 None => None,
             };
-            if change.is_some() || reference.is_none() {
+            let blinks = alternate.as_ref().is_some_and(|other| {
+                other.dimensions() == image.dimensions() && self::change(other, &image).is_none()
+            });
+            if (change.is_some() && !blinks) || reference.is_none() {
                 changing = change;
                 since = Instant::now();
+                alternate = reference
+                    .take()
+                    .map(|(_, old)| old)
+                    .filter(|old| vision::changed_pixels(old, &image) <= MAX_BLINKING_PIXELS);
                 reference = Some((area, image));
             }
         }

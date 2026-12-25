@@ -4,7 +4,9 @@ use std::{
     collections::HashMap,
     env,
     ffi::{OsStr, OsString},
-    fs, io,
+    fs::{self, File},
+    io::{self, Write},
+    os::fd::AsRawFd,
     os::unix::{
         fs::{MetadataExt, symlink},
         net::UnixStream,
@@ -17,14 +19,24 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail, ensure};
-use rustix::process::{Signal, set_parent_process_death_signal};
+use rustix::{
+    fs::{FlockOperation, flock},
+    process::{Signal, getuid, set_parent_process_death_signal},
+};
 
 use crate::{
+    namespaces::{self, Namespaces},
     process::{detach, stop_group},
     widgets::{self, Accessibility},
 };
 
 const BUS_TIMEOUT: Duration = Duration::from_secs(5);
+const DCONF_TIMEOUT: Duration = Duration::from_secs(3);
+/// Names of the private directories start with these.
+const RUNTIME_PREFIX: &str = "agent-desktop-";
+const SETTINGS_PREFIX: &str = "agent-desktop-settings-";
+/// A file in each private directory. The server keeps it locked while it runs.
+const LOCK: &str = "lock";
 const WAYLAND_SOCKET: &str = "wayland-0";
 
 /// Variables that lead to the user's own session.
@@ -67,6 +79,25 @@ const THEME: [&str; 9] = [
     "Trolltech.conf",
 ];
 
+/// Where GNOME stores the look of apps in dconf, and the keys that set it.
+const DCONF_PATH: &str = "/org/gnome/desktop/interface/";
+const DCONF_KEYS: [&str; 14] = [
+    "accent-color",
+    "color-scheme",
+    "cursor-size",
+    "cursor-theme",
+    "document-font-name",
+    "enable-animations",
+    "font-antialiasing",
+    "font-hinting",
+    "font-name",
+    "font-rgba-order",
+    "gtk-theme",
+    "icon-theme",
+    "monospace-font-name",
+    "text-scaling-factor",
+];
+
 /// Variables that make toolkits publish their widgets without a screen reader.
 const ACCESSIBILITY: [(&str, &str); 2] = [
     ("QT_LINUX_ACCESSIBILITY_ALWAYS_ON", "1"),
@@ -104,6 +135,11 @@ pub struct Session {
     settings_dir: Option<PathBuf>,
     accessibility: bool,
     bus: Option<Child>,
+    /// Those of the D-Bus daemon in the sandbox. Apps join them, as portals identify an
+    /// app by its process id.
+    namespaces: Option<Namespaces>,
+    /// Shows other servers that the private directories are in use.
+    locks: Vec<File>,
 }
 
 impl Session {
@@ -120,14 +156,24 @@ impl Session {
         }
 
         let parent = env::var_os("XDG_RUNTIME_DIR").map_or_else(env::temp_dir, PathBuf::from);
+        remove_leftovers(&parent, RUNTIME_PREFIX);
+        remove_leftovers(&env::temp_dir(), SETTINGS_PREFIX);
         let runtime_dir = tempfile::Builder::new()
-            .prefix("agent-desktop-")
+            .prefix(RUNTIME_PREFIX)
             .tempdir_in(&parent)
             .with_context(|| format!("could not create a directory in {}", parent.display()))?
             // `close` deletes it, with care for mounts inside it.
             .keep();
-        let mut session =
-            Self { options, runtime_dir, settings_dir: None, accessibility: false, bus: None };
+        let mut session = Self {
+            options,
+            runtime_dir,
+            settings_dir: None,
+            accessibility: false,
+            bus: None,
+            namespaces: None,
+            locks: Vec::new(),
+        };
+        session.locks.push(lock_dir(&session.runtime_dir)?);
         fs::write(session.alsa_config(), ALSA_CONFIG)?;
         // The D-Bus daemon prefers services in this directory to the installed ones.
         let services = session.runtime_dir.join("dbus-1/services");
@@ -140,8 +186,9 @@ impl Session {
             tracing::warn!("{ACCESSIBILITY_SERVICE} is not installed; accessibility is off");
         }
         if session.options.temp_settings {
-            let dir = tempfile::Builder::new().prefix("agent-desktop-settings-").tempdir()?.keep();
+            let dir = tempfile::Builder::new().prefix(SETTINGS_PREFIX).tempdir()?.keep();
             session.settings_dir = Some(dir.clone());
+            session.locks.push(lock_dir(&dir)?);
             for (_, name) in SETTINGS {
                 fs::create_dir(dir.join(name))?;
             }
@@ -208,8 +255,12 @@ impl Session {
         let args = ["--session", "--nofork", "--nopidfile"].map(String::from);
         let address = format!("--address=unix:path={}", self.bus_socket().display());
         let args = [&args[..], &[address]].concat();
+        let (mut info, info_writer) = io::pipe()?;
         let mut command =
-            self.command("dbus-daemon", &args, Some(Path::new("/")), &HashMap::new())?;
+            self.command_with("dbus-daemon", &args, Path::new("/"), &HashMap::new(), |bwrap| {
+                bwrap.args(["--unshare-pid", "--info-fd"]).arg(info_writer.as_raw_fd().to_string());
+                namespaces::inherit(bwrap, &[info_writer.as_raw_fd()]);
+            })?;
         command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
         // SAFETY: `prctl` is safe to call between fork and exec.
         unsafe {
@@ -218,7 +269,7 @@ impl Session {
         let program = command.get_program().to_owned();
         let bus = command.spawn().with_context(|| format!("could not start {program:?}"))?;
         let bus = self.bus.insert(bus);
-
+        drop(info_writer);
         let socket = self.runtime_dir.join("bus");
         let deadline = Instant::now() + BUS_TIMEOUT;
         while UnixStream::connect(&socket).is_err() {
@@ -228,11 +279,44 @@ impl Session {
             ensure!(Instant::now() < deadline, "the D-Bus daemon did not start in time");
             thread::sleep(Duration::from_millis(5));
         }
+        // `bwrap` creates the last namespace after it writes the information, so do this
+        // only once the daemon runs.
+        if self.options.sandbox {
+            match Namespaces::of_sandbox(&mut info) {
+                Ok(namespaces) => self.namespaces = Some(namespaces),
+                Err(error) => tracing::warn!("portals will refuse sandboxed apps: {error:#}"),
+            }
+        }
         if self.accessibility
             && let Err(error) = widgets::announce(&self.bus_socket())
         {
             tracing::warn!("some apps will not publish their widgets: {error:#}");
         }
+        if self.settings_dir.is_some()
+            && let Some(theme) = read_dconf_theme(None)
+            && let Err(error) = self.write_dconf(&theme)
+        {
+            tracing::warn!("could not copy the GNOME theme settings: {error:#}");
+        }
+        Ok(())
+    }
+
+    /// Changes the temporary dconf settings. `text` has the format of `dconf dump`.
+    fn write_dconf(&self, text: &str) -> Result<()> {
+        let args = ["load", DCONF_PATH].map(String::from);
+        let mut command = self.command("dconf", &args, Some(Path::new("/")), &HashMap::new())?;
+        command.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null());
+        let mut child = command.spawn()?;
+        // The text is shorter than the buffer of a pipe, so this does not block.
+        let written = child.stdin.take().unwrap().write_all(text.as_bytes());
+        let deadline = Instant::now() + DCONF_TIMEOUT;
+        while child.try_wait()?.is_none() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        let status = child.try_wait()?;
+        stop_group(&mut child);
+        written?;
+        ensure!(status.is_some_and(|status| status.success()), "dconf failed or did not end");
         Ok(())
     }
 
@@ -244,14 +328,33 @@ impl Session {
         cwd: Option<&Path>,
         env: &HashMap<String, String>,
     ) -> Result<Command> {
-        let cwd = cwd.unwrap_or(Path::new("."));
+        self.command_with(program, args, cwd.unwrap_or(Path::new(".")), env, |bwrap| {
+            if let Some(namespaces) = &self.namespaces {
+                namespaces.join(bwrap);
+            } else {
+                bwrap.arg("--unshare-pid");
+            }
+        })
+    }
+
+    /// `sandbox` adds options to the `bwrap` command, if one is used.
+    fn command_with(
+        &self,
+        program: &str,
+        args: &[String],
+        cwd: &Path,
+        env: &HashMap<String, String>,
+        sandbox: impl FnOnce(&mut Command),
+    ) -> Result<Command> {
         let cwd = cwd
             .canonicalize()
             .with_context(|| format!("cannot use directory {}", cwd.display()))?;
 
         let mut command = if self.options.sandbox {
             let mut command = Command::new("bwrap");
-            command.args(self.sandbox_args(&cwd)).arg("--").arg(program);
+            command.args(self.sandbox_args(&cwd));
+            sandbox(&mut command);
+            command.arg("--").arg(program);
             command
         } else {
             Command::new(program)
@@ -306,6 +409,11 @@ impl Session {
         for dir in ["/tmp", "/var/tmp", "/run"] {
             add(&["--tmpfs", dir].map(OsStr::new));
         }
+        // With AppArmor, D-Bus daemons stop if they cannot write here. They ignore
+        // AppArmor if its files are missing.
+        if Path::new(APPARMOR).is_dir() {
+            add(&["--tmpfs", APPARMOR].map(OsStr::new));
+        }
         // The DNS configuration, and the system libraries on NixOS.
         for path in ["/run/systemd/resolve", "/run/current-system", "/run/opengl-driver"] {
             add(&bind("--ro-bind-try", Path::new(path)).each_ref().map(|word| word.as_os_str()));
@@ -321,7 +429,7 @@ impl Session {
         for path in own.chain(&self.options.allow_write) {
             add(&bind("--bind", path).each_ref().map(|word| word.as_os_str()));
         }
-        add(&["--unshare-pid", "--unshare-ipc"].map(OsStr::new));
+        add(&[OsStr::new("--unshare-ipc")]);
         if !self.options.allow_network {
             add(&[OsStr::new("--unshare-net")]);
         }
@@ -346,6 +454,56 @@ impl Drop for Session {
     fn drop(&mut self) {
         self.close();
     }
+}
+
+const APPARMOR: &str = "/sys/kernel/security";
+
+/// Creates a lock file and locks it. The lock ends with this process.
+fn lock_dir(dir: &Path) -> Result<File> {
+    // The file gets its name after it is locked, so nobody sees it unlocked.
+    let new = dir.join("lock.new");
+    let file = File::create_new(&new)?;
+    flock(&file, FlockOperation::NonBlockingLockExclusive)?;
+    fs::rename(new, dir.join(LOCK))?;
+    Ok(file)
+}
+
+/// Deletes the private directories of servers that were killed.
+fn remove_leftovers(parent: &Path, prefix: &str) {
+    for entry in fs::read_dir(parent).into_iter().flatten().flatten() {
+        let path = entry.path();
+        let is_ours = entry.file_name().to_string_lossy().starts_with(prefix)
+            && entry.metadata().is_ok_and(|m| m.is_dir() && m.uid() == getuid().as_raw());
+        // Without a lock file, the directory is new or not from this program.
+        let lock = path.join(LOCK);
+        let is_file = fs::symlink_metadata(&lock).is_ok_and(|metadata| metadata.is_file());
+        if !is_ours || !is_file {
+            continue;
+        }
+        let Ok(file) = File::open(&lock) else { continue };
+        if flock(&file, FlockOperation::NonBlockingLockExclusive).is_ok()
+            && let Err(error) = remove_private_dir(&path)
+        {
+            tracing::warn!("could not delete {}: {error}", path.display());
+        }
+    }
+}
+
+/// The user's theme settings in dconf, in the format of `dconf dump`. `config` replaces
+/// the user's config directory.
+fn read_dconf_theme(config: Option<&Path>) -> Option<String> {
+    let mut command = Command::new("dconf");
+    command.args(["dump", DCONF_PATH]).stdin(Stdio::null()).stderr(Stdio::null());
+    if let Some(config) = config {
+        command.env("XDG_CONFIG_HOME", config);
+    }
+    let output = String::from_utf8(command.output().ok()?.stdout).ok()?;
+    let is_theme =
+        |line: &&str| line.split_once('=').is_some_and(|(key, _)| DCONF_KEYS.contains(&key));
+    // Keys in deeper paths follow other headers.
+    let section = output.strip_prefix("[/]\n")?.split("\n[").next()?;
+    let lines: Vec<_> = section.lines().filter(is_theme).collect();
+    (!lines.is_empty()).then(|| format!("[/]\n{}\n", lines.join("\n")))
 }
 
 const ACCESSIBILITY_SERVICE: &str = "org.a11y.Bus.service";
@@ -519,7 +677,9 @@ mod tests {
             let pid = self.launch("sh", &["-c", &script], &HashMap::new());
             wait_until("the script to end", || {
                 let output = self.apps.output(pid).unwrap();
-                (output.starts_with("exited") && output.contains("end-of-output")).then_some(output)
+                let ended = output.contains("end-of-output");
+                assert!(ended || !output.starts_with("exited"), "the script failed: {output}");
+                (output.starts_with("exited") && ended).then_some(output)
             })
         }
     }
@@ -633,6 +793,56 @@ mod tests {
         for unexpected in ["wrote-blocked", "has-network", "has-system-bus"] {
             assert!(!output.contains(unexpected), "{output}");
         }
+    }
+
+    /// Portals look up the process that sent a request.
+    #[test]
+    fn sandboxed_apps_share_process_ids_with_the_bus() {
+        let mut desktop = Desktop::start(Options { sandbox: true, ..Default::default() });
+        let output = desktop.run(
+            "pid=$(dbus-send --session --print-reply=literal --dest=org.freedesktop.DBus / \
+                 org.freedesktop.DBus.GetConnectionUnixProcessID \
+                 string:org.freedesktop.DBus | grep -o '[0-9]*$')
+             echo \"name=$(cat /proc/$pid/comm) uid=$(id -u)\"
+             readlink /proc/$pid/root
+             ls /proc/self/fd | wc -l
+             grep CapEff /proc/self/status",
+        );
+        let uid = getuid().as_raw();
+        assert!(output.contains(&format!("name=dbus-daemon uid={uid}\n/\n")), "{output}");
+        assert!(output.contains("CapEff:\t0000000000000000"), "{output}");
+    }
+
+    #[test]
+    fn leftovers_of_killed_servers_are_deleted() {
+        let parent = tempfile::tempdir().unwrap();
+        let dir = |name: &str| {
+            let dir = parent.path().join(name);
+            fs::create_dir(&dir).unwrap();
+            fs::write(dir.join("file"), "").unwrap();
+            dir
+        };
+        let (killed, running) = (dir("agent-desktop-a"), dir("agent-desktop-b"));
+        let (unknown, other) = (dir("agent-desktop-c"), dir("other"));
+        drop(lock_dir(&killed).unwrap());
+        drop(lock_dir(&other).unwrap());
+        let _lock = lock_dir(&running).unwrap();
+        remove_leftovers(parent.path(), RUNTIME_PREFIX);
+        assert!(!killed.exists());
+        assert!(running.exists() && unknown.exists() && other.exists());
+    }
+
+    #[test]
+    fn gnome_theme_is_copied() {
+        let source = Desktop::start(Options { temp_settings: true, ..Default::default() });
+        let config = source.session.settings_dir.as_ref().unwrap().join("config");
+        source
+            .session
+            .write_dconf("[/]\ngtk-theme='Test'\nclock-format='12h'\n[sub]\nfont-name='No'\n")
+            .unwrap();
+        let theme = read_dconf_theme(Some(&config)).unwrap();
+        assert!(theme.contains("gtk-theme='Test'\n"), "{theme}");
+        assert!(!theme.contains("clock-format") && !theme.contains("'No'"), "{theme}");
     }
 
     #[test]
